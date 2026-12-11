@@ -54,18 +54,25 @@ fails with "Invalid symbol 239, offset 0".
 Keep the private key out of git; if it is ever lost, updates for existing
 installs break (they only trust the matching public key).
 
-**Code signing (the remaining step).** Recommended: **Azure Trusted
-Signing** — subscription-priced, no hardware token, builds SmartScreen
-reputation over time. Once the account and certificate profile exist:
+**Code signing (the remaining step).** Any valid signature gets the installer
+past Smart App Control; SmartScreen still warns until signed releases build
+reputation. The options:
+
+- **SignPath Foundation:** free for open-source projects it accepts. The
+  certificate names SignPath Foundation as the publisher, and each release is
+  approved in its portal.
+- **Azure Artifact Signing** (formerly Trusted Signing): about $10 a month,
+  no hardware token, but open to individuals only in the USA and Canada.
+- **An OV or EV certificate:** EV has not given instant SmartScreen trust
+  since 2024, so it isn't worth its extra cost and hardware token.
+
+Once one is set up:
 
 1. Add `bundle.windows.signCommand` in `tauri.conf.json` (or wire
-   `TAURI_WINDOWS_SIGN_COMMAND`) to call the Trusted Signing client against
-   the built artifacts.
-2. Add the account's credentials as repo secrets and uncomment the signing
-   env in `.github/workflows/release.yml`.
-
-An EV certificate on a hardware token is the alternative — instant
-zero-warning trust, higher cost, and token handling in CI.
+   `TAURI_WINDOWS_SIGN_COMMAND`) to call its signing tool against the built
+   artifacts.
+2. Add the credentials as repo secrets and uncomment the signing env in
+   `.github/workflows/release.yml`.
 
 ## Cutting a release
 
@@ -119,7 +126,8 @@ The release job stops before anything is signed if any of these fail:
   `v` + the version in all five files listed above.
 - **Tests.** Both vitest suites and `cargo test`.
 - **ggml flags.** The job sets `GGML_NATIVE=OFF`, then reads whisper-rs-sys's
-  `CMakeCache.txt` and requires `GGML_NATIVE` and `GGML_AVX512` to be `OFF`.
+  `CMakeCache.txt` and requires `GGML_NATIVE` to be `OFF`, and `GGML_AVX2` and
+  `GGML_VULKAN` to be `ON`.
   ggml has no runtime CPU dispatch, so a native build bakes in whatever the
   runner's CPU supports: the v0.4.1 draft came out with AVX-512 code that
   crashes on CPUs without it. Off selects ggml's portable AVX2 set. The job

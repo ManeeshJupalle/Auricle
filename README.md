@@ -201,7 +201,10 @@ home screen say when Ollama isn't there or lacks the model.
 > **First install:** the installer isn't code-signed yet, so SmartScreen says
 > "Windows protected your PC". Click **More info → Run anyway**. After that,
 > every update the app downloads is signature-verified against the key built
-> into it ([RELEASING.md](RELEASING.md)).
+> into it ([RELEASING.md](RELEASING.md)). With Smart App Control on, Windows
+> may block the installer outright: there is no **Run anyway**, and no way to
+> allow a single app
+> ([Microsoft's FAQ](https://support.microsoft.com/en-us/windows/security/threat-malware-protection/smart-app-control-frequently-asked-questions)).
 
 **Just the engine:**
 
@@ -250,8 +253,9 @@ first use, SHA-256 verified.
 <summary>Dictation in more detail</summary>
 
 - Your clipboard is put back once the target app has actually read the text;
-  if it never does, the text stays on your clipboard and the pill says so, so a
-  failed paste never loses your words. `Esc` cancels.
+  if it never does, the text stays on your clipboard and the pill says so. If
+  another program holds the clipboard, or something else is copied before the
+  paste is read, the text is lost, and the pill says that too. `Esc` cancels.
 - Prefer press-to-start, press-to-paste? Put `[dictation]` / `mode = "toggle"`
   in `%LOCALAPPDATA%\auricle\overlay.toml` (the key is `[hotkeys] dictate`).
 - Tray → **Dictation setup** checks the hotkey, the engine, and which provider
@@ -386,7 +390,7 @@ Attendee's (API-first, swappable STT) and ships them as one lightweight daemon.
 | Capture | local system audio + mic | bot joins the meeting | local system audio + mic |
 | STT | local only | cloud, swappable | **local + cloud, swappable per session** |
 | Interface | the desktop app | REST API | **REST/WS API; dashboard + overlay are just clients** |
-| Runtime | Tauri + Next.js | Django/Postgres/Redis fleet | **one ~39 MB binary, SQLite** |
+| Runtime | Tauri + Next.js | Django/Postgres/Redis fleet | **one ~98 MB binary, SQLite** |
 | Audio leaves your machine | no | yes | **only if you opt into a cloud provider** |
 
 <details>
@@ -577,9 +581,9 @@ announces it. Tell people you're transcribing; the rules on recording
 conversations vary by place.
 
 **Do I need a GPU?** No. Local Whisper runs on the CPU, and `base.en` keeps up
-on a 2019 laptop; `small.en` doesn't (see Limitations). A GPU build through
-Vulkan is wired up but has never been compiled or run
-([BUILDING.md](BUILDING.md)).
+on a 2019 laptop; `small.en` doesn't (see Limitations). With a dedicated
+graphics card that has a Vulkan driver (NVIDIA, AMD, or Intel Arc), it runs
+there by itself, over ten times faster.
 
 **Does it work offline?** Yes, with `whisper-local` and a local Ollama model,
 once the Whisper model has downloaded.
