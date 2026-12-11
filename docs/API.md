@@ -653,8 +653,10 @@ unsupported/blocked, no OCR language pack, capture/OCR error).
 The assistant service (the copilot's engine-side half): builds a prompt
 from the question, optional on-demand screen OCR, an in-memory rolling
 window of the live transcript (last `copilot.transcript_window_min`
-minutes, default 10; when the ask resolves to a session, by `session_id` or
-because one is recording, only that session's lines), and optional
+minutes, default 10, or `copilot.local_transcript_window_min`, default 2,
+when the provider runs on this machine, as Ollama does; when the ask
+resolves to a session, by `session_id` or because one is recording, only
+that session's lines), and optional
 follow-up history — then streams the
 LLM answer as Server-Sent Events. Every fragment is simultaneously
 mirrored on `/ws/live` as `answer_delta` / `answer_done` / `ask_error`
@@ -701,7 +703,10 @@ data: {"ask_id":"a19f69571183","type":"answer_done","usage":{"completion_tokens"
 
 The opening `ask_started` event echoes exactly what context was
 captured (the honesty affordance the overlay's context chips are built
-from). `usage` is the provider's token report, when it sends one. SSE
+from). Since 0.5.6 it also carries `transcript_window_min`, the minutes of
+transcript the ask read (`null` when it read none), as the local window can
+be shorter than the configured one; the exchange above predates it. `usage`
+is the provider's token report, when it sends one. SSE
 keep-alive comments (`:`) bridge long silent stretches — a local
 reasoning model can think for a long time before its first visible
 token (see docs/PHASE8_ASSISTANT_REPORT.md for measured numbers).
@@ -725,6 +730,10 @@ model cut off at its output limit is not an error: it ends with
 
 Config (`[copilot]` in auricle.toml): `transcript_window_min` (10; `0` warns,
 and asks and `auricle.live_transcript` then get no transcript),
+`local_transcript_window_min` (2: the window for an ask answered on this
+machine, when shorter; a local model's wait is mostly reading the prompt,
+about 3.5 s to the first word with 2 minutes on a 2019 laptop with
+llama3.1, and 20 s with 10),
 `max_screen_chars` (6000), `retain_context` (false),
 `provider` (unset → LLM default). The overlay's hotkeys are not set here: it
 reads them from `[hotkeys]` (`summon`, `quick`, `dictate`) in its own

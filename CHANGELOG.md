@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.6 — 2026-12-11
+
+- **The copilot answers in seconds with a local model.** An ask read the last
+  10 minutes of transcript whatever answered it, and a model on your own
+  machine spends most of its wait reading: on a 2019 laptop with a GTX 1660
+  Ti, `llama3.1` through Ollama took about 20 s to its first word mid-call.
+  An ask answered on this machine (Ollama, or any endpoint on localhost) now
+  reads the last 2 minutes, and the first word comes in about 3.5 s. Cloud
+  providers still read 10 minutes; Groq answered the same 10-minute ask in
+  0.4 s. Set `local_transcript_window_min` under `[copilot]` in
+  `auricle.toml` to change it.
+- **The transcript chip names the window the ask read.** The copilot card
+  labelled it with its own setting, 10 minutes, which would have been wrong
+  for a local ask. `ask_started` now carries `transcript_window_min`, and the
+  chip shows that.
+
 ## 0.5.5 — 2026-11-16
 
 - **Ollama summaries of long meetings are over three times faster.** Each

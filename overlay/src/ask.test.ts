@@ -89,6 +89,19 @@ describe('ask SSE event mapping', () => {
     expect(started).toMatchObject({ provider: null });
   });
 
+  it('labels the transcript chip with the window the engine read', () => {
+    // An answer from this machine reads a shorter window than the overlay's
+    // own setting; the chip must name the one that was sent.
+    const started = applyAskEvent(
+      { type: 'ask_started', ask_id: 'a', screen: null, transcript_segments: 6, transcript_window_min: 2 },
+      10,
+      0,
+    );
+    expect(started).toMatchObject({
+      chips: [{ icon: 'transcript', label: 'transcript: last 2 min · 6 segments' }],
+    });
+  });
+
   it('ignores unknown event types (forward compatibility)', () => {
     expect(applyAskEvent({ type: 'shiny_new_event' }, 10, 0)).toBeNull();
   });

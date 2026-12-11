@@ -76,6 +76,18 @@ pub struct AskBody {
     exclude_hwnd: Option<isize>,
 }
 
+/// Minutes of transcript an ask reads. A model on this machine spends most
+/// of its wait reading the prompt, so it gets the shorter local window.
+fn transcript_window(copilot: &auricle_core::CopilotConfig, local: bool) -> u64 {
+    if local {
+        copilot
+            .local_transcript_window_min
+            .min(copilot.transcript_window_min)
+    } else {
+        copilot.transcript_window_min
+    }
+}
+
 pub async fn ask(State(state): State<AppState>, Json(body): Json<AskBody>) -> Response {
     let question = body.question.trim().to_string();
     if question.is_empty() {
@@ -199,8 +211,10 @@ pub async fn ask(State(state): State<AppState>, Json(body): Json<AskBody>) -> Re
 
     // The window is a span of time, so just after one call it still holds that
     // call's last minutes. An ask about a meeting reads that meeting alone.
+    let local = crate::egress::llm_egress(&provider_id, &cfg).0 == "local";
+    let window_min = transcript_window(&cfg.copilot, local);
     let transcript_segments = body.include_transcript.then(|| {
-        let mut segments = state.ring.snapshot();
+        let mut segments = state.ring.snapshot_within(window_min);
         if let Some(session) = &resolved_session {
             segments.retain(|seg| seg.session == session.id);
         }
@@ -215,7 +229,7 @@ pub async fn ask(State(state): State<AppState>, Json(body): Json<AskBody>) -> Re
                 .as_ref()
                 .map(|segments| TranscriptWindow {
                     segments,
-                    window_min: cfg.copilot.transcript_window_min,
+                    window_min,
                 }),
             session_title: resolved_session.as_ref().map(|s| s.title.as_str()),
         },
@@ -277,6 +291,7 @@ pub async fn ask(State(state): State<AppState>, Json(body): Json<AskBody>) -> Re
             "ocr_ms": s.ocr_ms,
         })),
         "transcript_segments": transcript_segments.as_ref().map(|s| s.len()),
+        "transcript_window_min": transcript_segments.as_ref().map(|_| window_min),
     });
     let _ = event_tx.try_send(Event::default().data(started.to_string()));
 
@@ -381,4 +396,23 @@ pub async fn ask(State(state): State<AppState>, Json(body): Json<AskBody>) -> Re
     Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_model_on_this_machine_reads_the_shorter_window() {
+        let copilot = auricle_core::CopilotConfig::default();
+        assert_eq!(transcript_window(&copilot, true), 2);
+        assert_eq!(transcript_window(&copilot, false), 10);
+
+        // The local window shortens the main one; it never lengthens it.
+        let copilot = auricle_core::CopilotConfig {
+            transcript_window_min: 1,
+            ..Default::default()
+        };
+        assert_eq!(transcript_window(&copilot, true), 1);
+    }
 }

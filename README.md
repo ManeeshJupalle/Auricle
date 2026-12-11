@@ -37,7 +37,7 @@
   <sub>A finished meeting. Every meeting in the dashboard images and demos below is made up.</sub>
 </p>
 
-> **What's in the download today.** The latest release is v0.5.5: meeting
+> **What's in the download today.** The latest release is v0.5.6: meeting
 > transcripts, summaries, search, and the copilot, plus dictation, the MCP
 > server, line-level search, and retention and backups, in the look these
 > screenshots show. The [changelog](CHANGELOG.md) lists everything above 0.4.0.
@@ -111,7 +111,11 @@ Mid-meeting, `Ctrl+Shift+A` captures the active window (OCR'd by Windows,
 locally) and the last 10 minutes of the meeting's transcript, and streams an
 answer to "what's happening right now?" into a small always-on-top card.
 Between meetings it reads the last 10 minutes of whatever was said, so it
-still works just after you hang up. Context chips
+still works just after you hang up. With a model on your own machine
+(Ollama) it reads the last 2 minutes instead, because a local model's wait is
+mostly reading: on a 2019 laptop, `llama3.1` starts answering in about 3.5 s
+with 2 minutes, and 20 s with 10 (`local_transcript_window_min` under
+`[copilot]` in `auricle.toml` changes it). Context chips
 name exactly what was captured. `Ctrl+Shift+Space` opens the card to ask
 anything, and `Esc` dismisses it. The card is in your screen shares unless you
 tick **Hide copilot from screen shares** in the tray, which is free and off by
@@ -433,8 +437,9 @@ returns reading-order text. Warm capture→text is 175–300 ms on 1080p windows
 ([docs/PHASE7_VISION_REPORT.md](docs/PHASE7_VISION_REPORT.md)).
 
 `POST /api/v1/ask` combines your question, an on-demand screen capture, and the
-last 10 minutes of live transcript (an in-memory rolling window, no database
-reads; only the meeting's own lines while one is recording), and streams an
+last 10 minutes of live transcript (2 with a model on this machine; an
+in-memory rolling window, no database reads; only the meeting's own lines
+while one is recording), and streams an
 LLM answer as SSE, mirrored on the same WebSocket the
 dashboard holds. Follow-ups see your earlier asks from in-memory history.
 Ollama, Groq, or any OpenAI-compatible endpoint:

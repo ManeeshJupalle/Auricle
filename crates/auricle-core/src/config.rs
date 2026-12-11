@@ -241,6 +241,12 @@ impl Default for OpenAiLlmConfig {
 pub struct CopilotConfig {
     /// Rolling in-memory transcript window fed to asks, in minutes.
     pub transcript_window_min: u64,
+    /// The window for an ask answered on this machine (Ollama, or any
+    /// endpoint on localhost), when shorter. A local model's wait is mostly
+    /// reading the prompt: llama3.1 on a 2019 laptop with a GTX 1660 Ti gave
+    /// its first word in about 3.5 s with 2 minutes of transcript and 20 s
+    /// with 10.
+    pub local_transcript_window_min: u64,
     /// Screen OCR text is truncated to this many characters before it
     /// enters the prompt.
     pub max_screen_chars: usize,
@@ -257,6 +263,7 @@ impl Default for CopilotConfig {
     fn default() -> Self {
         CopilotConfig {
             transcript_window_min: 10,
+            local_transcript_window_min: 2,
             max_screen_chars: 6_000,
             retain_context: false,
             hotkey_summon: "Ctrl+Shift+Space".to_string(),
@@ -754,6 +761,7 @@ model = "m"
 
 [copilot]
 transcript_window_min = 5
+local_transcript_window_min = 1
 max_screen_chars = 100
 retain_context = true
 hotkey_summon = "Ctrl+Shift+Space"
@@ -1071,6 +1079,10 @@ base_url = "http://localhost:8080/v1"
     fn copilot_defaults_and_overrides() {
         let cfg = Config::parse("").unwrap();
         assert_eq!(cfg.copilot.transcript_window_min, 10);
+        assert_eq!(cfg.copilot.local_transcript_window_min, 2);
+        let cfg = Config::parse("[copilot]\nlocal_transcript_window_min = 5\n").unwrap();
+        assert_eq!(cfg.copilot.local_transcript_window_min, 5);
+        let cfg = Config::parse("").unwrap();
         assert_eq!(cfg.copilot.max_screen_chars, 6_000);
         assert!(!cfg.copilot.retain_context, "privacy default: off");
         assert_eq!(cfg.copilot.hotkey_summon, "Ctrl+Shift+Space");

@@ -338,6 +338,8 @@ async fn ask_streams_sse_mirrors_ws_and_carries_screen_context() {
         events[0]["screen"]["window_title"],
         "Sprint 12 Board - Jira"
     );
+    // No transcript was asked for, so no window either.
+    assert!(events[0]["transcript_window_min"].is_null(), "{events:?}");
     let ask_id = events[0]["ask_id"].as_str().unwrap();
     let deltas: Vec<&str> = events
         .iter()
@@ -443,6 +445,8 @@ async fn transcript_window_reaches_the_prompt_even_after_the_session_stops() {
     assert_eq!(events[0]["type"], "ask_started");
     assert!(events[0]["screen"].is_null());
     assert!(events[0]["transcript_segments"].as_u64().unwrap() > 0);
+    // The test LLM is on this machine, so the ask read the local window.
+    assert_eq!(events[0]["transcript_window_min"], 2, "{events:?}");
     assert_eq!(events.last().unwrap()["type"], "answer_done");
 
     let reqs = llm.received_requests().await.unwrap();
@@ -451,10 +455,7 @@ async fn transcript_window_reaches_the_prompt_even_after_the_session_stops() {
         .as_str()
         .unwrap()
         .to_string();
-    assert!(
-        user.contains("## Recent transcript (last 10 min)"),
-        "{user}"
-    );
+    assert!(user.contains("## Recent transcript (last 2 min)"), "{user}");
     assert!(user.contains("Them: spoken words"), "{user}");
 }
 

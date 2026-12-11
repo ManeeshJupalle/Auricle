@@ -70,9 +70,9 @@ pub struct OverlaySection {
     pub theme: String,
     /// The engine's base URL (public API).
     pub engine_url: String,
-    /// Shown on the transcript context chip ("last N min"). The engine
-    /// does not expose its `copilot.transcript_window_min` over the API,
-    /// so this mirrors it (default matches the engine default).
+    /// Shown on the transcript context chip ("last N min") when the engine
+    /// doesn't say which window an ask read; engines since 0.5.6 do, in
+    /// `ask_started`. Mirrors the engine's `copilot.transcript_window_min`.
     pub transcript_window_min: u64,
     /// Keep the copilot card out of screen shares and recordings
     /// (`WDA_EXCLUDEFROMCAPTURE`). Off unless the user turns it on.

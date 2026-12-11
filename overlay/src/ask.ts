@@ -28,6 +28,8 @@ export function applyAskEvent(
         screen: (ev.screen as AskStartedInfo['screen']) ?? null,
         transcript_segments:
           typeof ev.transcript_segments === 'number' ? ev.transcript_segments : null,
+        transcript_window_min:
+          typeof ev.transcript_window_min === 'number' ? ev.transcript_window_min : null,
       };
       return {
         type: 'ASK_STARTED',

@@ -100,6 +100,19 @@ impl TranscriptRing {
         self.snapshot_at(Instant::now())
     }
 
+    /// The newest `window_min` minutes of [`Self::snapshot`]: a shorter
+    /// window than the ring's, never a longer one.
+    pub fn snapshot_within(&self, window_min: u64) -> Vec<RingSegment> {
+        self.snapshot_within_at(window_min, Instant::now())
+    }
+
+    fn snapshot_within_at(&self, window_min: u64, now: Instant) -> Vec<RingSegment> {
+        let window = Duration::from_secs(window_min * 60);
+        let mut segments = self.snapshot_at(now);
+        segments.retain(|seg| now.duration_since(seg.received_at) <= window);
+        segments
+    }
+
     /// Forget a deleted session, including anything of it still to arrive.
     pub fn purge(&self, session: &str) {
         let mut inner = self.inner.lock().unwrap();
@@ -172,6 +185,28 @@ mod tests {
 
         // 10 minutes later still: everything has aged out.
         assert!(ring.snapshot_at(t0 + Duration::from_secs(1_500)).is_empty());
+    }
+
+    #[test]
+    fn a_shorter_window_takes_only_the_newest_minutes() {
+        let ring = TranscriptRing::new(10);
+        let t0 = Instant::now();
+        for (text, secs) in [("old", 0), ("recent", 420), ("newest", 530)] {
+            let at = t0 + Duration::from_secs(secs);
+            ring.push_at(seg(text, at), at);
+        }
+        let now = t0 + Duration::from_secs(540);
+        let texts = |window_min| -> Vec<String> {
+            ring.snapshot_within_at(window_min, now)
+                .into_iter()
+                .map(|s| s.text)
+                .collect()
+        };
+        // 2 minutes back from 9:00 is 7:00: "recent" at exactly 7:00 is in.
+        assert_eq!(texts(2), ["recent", "newest"]);
+        assert_eq!(texts(1), ["newest"]);
+        // Never more than the ring holds.
+        assert_eq!(texts(30), ["old", "recent", "newest"]);
     }
 
     #[test]
