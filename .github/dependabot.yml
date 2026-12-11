@@ -1,11 +1,18 @@
 version: 2
 updates:
+  # Minor and patch updates come as one pull request per directory, so single
+  # bumps don't fill Dependabot's limit of five open pull requests and stop it.
+  # Major updates still come one at a time.
   - package-ecosystem: cargo
     directories:
       - /
       - /overlay/src-tauri
     schedule:
       interval: weekly
+    groups:
+      minor-and-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
 
   - package-ecosystem: npm
     directories:
@@ -13,6 +20,10 @@ updates:
       - /overlay
     schedule:
       interval: weekly
+    groups:
+      minor-and-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
 
   - package-ecosystem: github-actions
     directory: /

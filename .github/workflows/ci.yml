@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Advisories land without a push, so CI also runs weekly (Mondays) for the
+  # audit job to catch them.
+  schedule:
+    - cron: '0 6 * * 1'
 
 permissions:
   contents: read
