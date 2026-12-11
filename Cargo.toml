@@ -34,7 +34,7 @@ auricle-server = { path = "crates/auricle-server", version = "0.5.6" }
 # Security_Authorization_AppCapabilityAccess is required for
 # GraphicsCaptureAccess::RequestAccessAsync to exist at all (its return
 # type lives in that namespace — see docs/PHASE7_VISION_REPORT.md).
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Foundation",
     "Foundation_Collections",
     "Globalization",
