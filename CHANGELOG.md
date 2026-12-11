@@ -15,6 +15,10 @@
   labelled it with its own setting, 10 minutes, which would have been wrong
   for a local ask. `ask_started` now carries `transcript_window_min`, and the
   chip shows that.
+- **Dependencies with security advisories are updated.** `serde_json` moves
+  to 1.0.157 (RUSTSEC-2026-0649, 0650 and 0659), `url` to 2.5.9
+  (RUSTSEC-2026-0592), and the overlay's `cookie` to 0.18.4
+  (RUSTSEC-2026-0594).
 
 ## 0.5.5 — 2026-11-16
 
