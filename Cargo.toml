@@ -34,7 +34,7 @@ auricle-server = { path = "crates/auricle-server", version = "0.5.6" }
 # Security_Authorization_AppCapabilityAccess is required for
 # GraphicsCaptureAccess::RequestAccessAsync to exist at all (its return
 # type lives in that namespace — see docs/PHASE7_VISION_REPORT.md).
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Foundation",
     "Foundation_Collections",
     "Globalization",
@@ -58,7 +58,7 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 cpal = "0.18.1"
-rtrb = "0.3"
+rtrb = "0.4"
 rubato = "5"
 hound = "3.5"
 serde = { version = "1", features = ["derive"] }
@@ -70,7 +70,7 @@ whisper-rs = "0.16"
 voice_activity_detector = "0.2.1"
 # `stream` exposes bytes_stream() for SSE chat streaming (auricle-llm).
 reqwest = { version = "0.12", features = ["multipart", "json", "stream"] }
-sha2 = "0.10"
+sha2 = "0.11"
 # Optimization-barrier-protected constant-time comparison for the bearer
 # token (a hand-rolled fold can be legalized into an early-exit compare).
 subtle = "2"
@@ -104,7 +104,7 @@ schemars = "1"
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["fs"] }
 # `bundled` compiles SQLite in: Windows ships no system sqlite3.
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 rust-embed = { version = "8", features = ["interpolate-folder-path"] }
 # Companion to rust-embed: content-type headers for the embedded UI files
 # (not named in the architecture doc, but rust-embed serves raw bytes only).

@@ -44,7 +44,8 @@ tokio = { version = "1", features = ["time", "macros", "sync", "io-util"] }
 # it, SendInput, window focus, and reading a target's integrity level. Also
 # the screen-share switch: SetWindowDisplayAffinity, called directly so its
 # failure is heard.
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
