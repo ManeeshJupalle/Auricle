@@ -12,8 +12,48 @@ import {
   ollamaPlace,
   providerWhere,
   templateName,
+  transcriptionStoppedLine,
   withoutRepeatedTitle,
 } from './words';
+
+describe('transcriptionStoppedLine', () => {
+  const refused = {
+    channels: ['mic', 'loopback'],
+    message: 'HTTP 401 from Groq; check the API key and model. Not retrying',
+    at_ms: 192_000,
+    audio_kept: false,
+  };
+
+  it('says why, now, and whether the audio goes on', () => {
+    expect(transcriptionStoppedLine(refused)).toBe(
+      'Transcription stopped: HTTP 401 from Groq; check the API key and model. Not retrying.',
+    );
+    expect(transcriptionStoppedLine({ ...refused, audio_kept: true })).toBe(
+      'Transcription stopped: HTTP 401 from Groq; check the API key and model. Not retrying. ' +
+        'The audio is still being recorded until you stop.',
+    );
+  });
+
+  it('says when, once the meeting is over', () => {
+    expect(transcriptionStoppedLine(refused, '03:12')).toBe(
+      'Transcription stopped at 03:12: HTTP 401 from Groq; check the API key and model. ' +
+        'Not retrying. Nothing after that was transcribed.',
+    );
+    expect(transcriptionStoppedLine({ ...refused, audio_kept: true }, '03:12')).toContain(
+      'The audio was kept to the end.',
+    );
+  });
+
+  it('names the one side that stopped, and claims nothing about the other', () => {
+    const mic = { ...refused, channels: ['mic'], message: 'the worker is gone.' };
+    expect(transcriptionStoppedLine(mic)).toBe(
+      'Transcription of your microphone stopped: the worker is gone.',
+    );
+    expect(transcriptionStoppedLine({ ...mic, channels: ['loopback'] }, '01:00')).toBe(
+      'Transcription of system audio stopped at 01:00: the worker is gone.',
+    );
+  });
+});
 
 describe('providerName', () => {
   it('names the providers people know', () => {

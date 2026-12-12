@@ -107,6 +107,18 @@ pub enum WsEvent {
         channel: String,
         message: String,
     },
+    /// A meeting's transcription stopped by itself, say on a refused key.
+    /// Sent once per channel that stops; `channels` lists every channel
+    /// stopped so far. With `audio_kept` the recording carries on as audio
+    /// until it is stopped; without, it ends once every channel has stopped.
+    TranscriptionStopped {
+        session: String,
+        channels: Vec<String>,
+        message: String,
+        /// Session time of the first channel's stop.
+        at_ms: u64,
+        audio_kept: bool,
+    },
     Error {
         session: String,
         message: String,

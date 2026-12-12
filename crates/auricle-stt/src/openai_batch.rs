@@ -284,11 +284,38 @@ async fn worker_loop(
                 }
             }
             Ok(None) => {} // empty, non-speech, or an interim given up on
-            Err(e) => {
+            Err(ChunkError::Failed(e)) => {
                 let _ = tx.send(SttEvent::Error(e.to_string()));
+            }
+            // Every later chunk would be refused too. Ending the worker ends
+            // the session's events, which the engine reads as transcription
+            // having stopped, instead of a meeting that saves nothing.
+            Err(ChunkError::Refused(message)) => {
+                let _ = tx.send(SttEvent::Error(message));
+                break;
             }
         }
     }
+}
+
+/// Why a chunk came back without text.
+enum ChunkError {
+    /// This chunk failed; the next may not.
+    Failed(Error),
+    /// The provider refuses the key, the account or the model.
+    Refused(String),
+}
+
+impl From<Error> for ChunkError {
+    fn from(e: Error) -> Self {
+        ChunkError::Failed(e)
+    }
+}
+
+/// Answers that every later upload would get too: a key that is wrong,
+/// revoked or out of credit, or an endpoint or model that isn't there.
+fn refuses_every_chunk(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 401..=404)
 }
 
 /// Upload one chunk with retry on 429/5xx (other 4xx fail fast). On 429 the
@@ -313,7 +340,7 @@ async fn transcribe_chunk(
     chunk: &AudioChunk,
     verbose: &mut bool,
     saw_429: &mut bool,
-) -> Result<Option<String>> {
+) -> std::result::Result<Option<String>, ChunkError> {
     let wav = encode_wav_16bit(&chunk.samples, chunk.sample_rate_hz)?;
     let low_energy = is_low_energy(&chunk.samples, chunk.sample_rate_hz);
 
@@ -364,7 +391,12 @@ async fn transcribe_chunk(
                         *verbose = false;
                         continue;
                     }
-                    return Err(Error::Stt(format!("{detail} (not retryable)")));
+                    if refuses_every_chunk(status) {
+                        return Err(ChunkError::Refused(format!(
+                            "{detail}; check the API key and model. Not retrying"
+                        )));
+                    }
+                    return Err(Error::Stt(format!("{detail} (not retryable)")).into());
                 }
                 let wait = if status.as_u16() == 429 {
                     *saw_429 = true;
@@ -383,7 +415,8 @@ async fn transcribe_chunk(
         if attempt >= MAX_ATTEMPTS {
             return Err(Error::Stt(format!(
                 "{retryable_error} (giving up after {attempt} attempts)"
-            )));
+            ))
+            .into());
         }
         let backoff = backoff_with_jitter(attempt);
         let wait = server_wait.map_or(backoff, |s| s.max(backoff).min(MAX_RATE_LIMIT_WAIT));
@@ -653,6 +686,39 @@ mod tests {
     #[tokio::test]
     async fn interims_resume_after_finals_that_failed() {
         assert_interims_resume_after_finals_answered_with(ResponseTemplate::new(400)).await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_key_ends_the_session_instead_of_failing_every_chunk() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        let mut session = session_on(&server, "en").await;
+        for _ in 0..3 {
+            session.feed(final_chunk()).await.unwrap();
+        }
+
+        // Said once, and then the events end: the engine reads that end as
+        // transcription having stopped.
+        let mut errors = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(ev) = session.next_event().await {
+                if let SttEvent::Error(message) = ev {
+                    errors.push(message);
+                }
+            }
+        })
+        .await
+        .expect("the session's events never ended");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("401") && errors[0].contains("API key"),
+            "{}",
+            errors[0]
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]

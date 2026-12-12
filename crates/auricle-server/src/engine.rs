@@ -778,8 +778,11 @@ impl Engine {
         let (loop_batch_tx, loop_batch_rx) = mpsc::unbounded_channel();
         let mut drain_joins: Vec<std::thread::JoinHandle<()>> = Vec::new();
         let mut capture_drops: Vec<(ChannelId, Arc<AtomicU64>, u32)> = Vec::new();
+        // Only a device feed writes the retained files.
+        let mut audio_kept = false;
         match feed {
             Feed::Devices(mc, lc) => {
+                audio_kept = mic_wav.is_some() && loop_wav.is_some();
                 for c in [&mc, &lc] {
                     capture_drops.push((c.channel, c.dropped.clone(), c.native_rate_hz));
                 }
@@ -834,21 +837,35 @@ impl Engine {
         }
 
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-        let mic_driver = tokio::spawn(drive_channel(
-            mic_batch_rx,
-            mic_pipeline,
-            mic_session,
+        let transcription = TranscriptionWatch {
+            store: self.store.clone(),
+            important_tx: self.important_tx.clone(),
+            session: session_id.to_string(),
+            clock: session_clock,
+            audio_kept,
+            stopped: Arc::default(),
+        };
+        let mic_driver = tokio::spawn(transcription.clone().watch(
             ChannelId::Mic,
-            ev_tx.clone(),
-            session_clock,
+            drive_channel(
+                mic_batch_rx,
+                mic_pipeline,
+                mic_session,
+                ChannelId::Mic,
+                ev_tx.clone(),
+                session_clock,
+            ),
         ));
-        let loop_driver = tokio::spawn(drive_channel(
-            loop_batch_rx,
-            loop_pipeline,
-            loop_session,
+        let loop_driver = tokio::spawn(transcription.watch(
             ChannelId::Loopback,
-            ev_tx,
-            session_clock,
+            drive_channel(
+                loop_batch_rx,
+                loop_pipeline,
+                loop_session,
+                ChannelId::Loopback,
+                ev_tx,
+                session_clock,
+            ),
         ));
         let collector = tokio::spawn(collect_events(
             ev_rx,
@@ -1353,7 +1370,7 @@ impl Engine {
             // The drive flushes the last chunk and waits for its text, within
             // its own bounds.
             End::Stop => {
-                let drive = drive.await;
+                let drive = drive.await.map(|end| end.shed);
                 match heard.await {
                     Ok((text, Some(error))) if text.is_empty() => Outcome::Failed(error),
                     Ok((text, error)) => Outcome::Heard {
@@ -2003,7 +2020,14 @@ fn spawn_drain<W: Write + Seek + Send + 'static>(
         let mut sq_sum = 0f64;
         let mut sq_count = 0usize;
         let mut last_vu = Instant::now();
+        // Cleared when transcription goes away mid-session (a refused key,
+        // a dead worker). Retained audio carries on to the stop regardless:
+        // it is the copy that outlives a failed transcription.
+        let mut feeding = true;
         loop {
+            if !feeding && wav.is_none() {
+                break;
+            }
             // ~10 Hz VU tick; RMS 0 when the window saw no samples (a
             // silent loopback delivers nothing at all — Phase 1 finding).
             if last_vu.elapsed() >= VU_INTERVAL {
@@ -2035,8 +2059,8 @@ fn spawn_drain<W: Write + Seek + Send + 'static>(
                 if !out.is_empty() {
                     let wall_ms = clock();
                     retain(&mut wav, &report, |w| w.write(&out, wall_ms));
-                    if tx.send((out.clone(), wall_ms)).is_err() {
-                        break;
+                    if feeding && tx.send((out.clone(), wall_ms)).is_err() {
+                        feeding = false;
                     }
                 }
             } else if stop.load(Ordering::Relaxed) {
@@ -2099,7 +2123,8 @@ async fn feed_wav(
             tokio::time::sleep(Duration::from_micros(300)).await;
         }
     }
-    while !stop.load(Ordering::Relaxed) {
+    // Unless transcription has already gone, ending the session by itself.
+    while !stop.load(Ordering::Relaxed) && !tx.is_closed() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -2149,8 +2174,10 @@ async fn drive_channel<D: SpeechDetector>(
     channel: ChannelId,
     ev_tx: mpsc::UnboundedSender<(ChannelId, SttEvent)>,
     clock: Instant,
-) -> SttDrops {
+) -> DriveEnd {
     let mut stall_check = tokio::time::interval(STALL_CHECK_INTERVAL);
+    let mut last_error = None;
+    let mut stopped_early = false;
     'feed: loop {
         // Wait for audio or an STT event, whichever is ready first — the
         // old 50 ms poll here held arriving audio back for up to a poll
@@ -2163,11 +2190,17 @@ async fn drive_channel<D: SpeechDetector>(
             ev = session.next_event() => {
                 match ev {
                     Some(ev) => {
+                        if let SttEvent::Error(message) = &ev {
+                            last_error = Some(message.clone());
+                        }
                         let _ = ev_tx.send((channel, ev));
                         continue 'feed;
                     }
                     // Worker gone mid-session: stop feeding, settle below.
-                    None => break 'feed,
+                    None => {
+                        stopped_early = true;
+                        break 'feed;
+                    }
                 }
             }
             _ = stall_check.tick() => {
@@ -2177,6 +2210,7 @@ async fn drive_channel<D: SpeechDetector>(
                     let wall_ms = clock.elapsed().as_millis() as u64;
                     let chunks = pipeline.tick(wall_ms);
                     if !feed_chunks(session.as_mut(), chunks, channel, &ev_tx).await {
+                        stopped_early = true;
                         break 'feed;
                     }
                 }
@@ -2193,6 +2227,7 @@ async fn drive_channel<D: SpeechDetector>(
         for (samples, wall_ms) in batches {
             let chunks = pipeline.push_batch(&samples, wall_ms);
             if !feed_chunks(session.as_mut(), chunks, channel, &ev_tx).await {
+                stopped_early = true;
                 break 'feed;
             }
         }
@@ -2203,7 +2238,7 @@ async fn drive_channel<D: SpeechDetector>(
             let _ = session.feed(chunk).await;
         }
     }
-    settle_session(
+    let settled_error = settle_session(
         session.as_mut(),
         channel,
         &ev_tx,
@@ -2211,7 +2246,87 @@ async fn drive_channel<D: SpeechDetector>(
         FINISH_TIMEOUT,
     )
     .await;
-    session.drops()
+    DriveEnd {
+        shed: session.drops(),
+        // The worker's last word is usually why it went, and may still have
+        // been queued when feeding failed.
+        stopped: stopped_early.then(|| {
+            settled_error
+                .or(last_error)
+                .unwrap_or_else(|| "the transcription service stopped answering".to_string())
+        }),
+    }
+}
+
+/// How a channel's transcription ended.
+struct DriveEnd {
+    /// What the session shed.
+    shed: SttDrops,
+    /// Why transcription stopped by itself, before the capture side closed.
+    /// None for an ordinary stop.
+    stopped: Option<String>,
+}
+
+/// Records and announces a meeting's transcription stopping by itself: in the
+/// session's meta for whoever opens it later, and as an event for whoever is
+/// watching now. Otherwise the meeting just ends (or, with audio kept, goes
+/// quiet) with nothing on screen to say why.
+#[derive(Clone)]
+struct TranscriptionWatch {
+    store: Arc<Store>,
+    important_tx: broadcast::Sender<WsEvent>,
+    session: String,
+    clock: Instant,
+    audio_kept: bool,
+    /// The channels stopped so far, and when the first did.
+    stopped: Arc<Mutex<(Vec<String>, Option<u64>)>>,
+}
+
+impl TranscriptionWatch {
+    async fn watch(
+        self,
+        channel: ChannelId,
+        drive: impl std::future::Future<Output = DriveEnd>,
+    ) -> SttDrops {
+        let end = drive.await;
+        if let Some(message) = end.stopped {
+            self.report(channel, message);
+        }
+        end.shed
+    }
+
+    fn report(&self, channel: ChannelId, message: String) {
+        let (channels, at_ms) = {
+            let mut stopped = self.stopped.lock().unwrap();
+            stopped.0.push(channel.to_string());
+            let at_ms = *stopped
+                .1
+                .get_or_insert_with(|| self.clock.elapsed().as_millis() as u64);
+            (stopped.0.clone(), at_ms)
+        };
+        let info = serde_json::json!({
+            "channels": channels,
+            "message": message,
+            "at_ms": at_ms,
+            "audio_kept": self.audio_kept,
+        });
+        if let Err(e) = self
+            .store
+            .set_session_meta(&self.session, "transcription_stopped", &info)
+        {
+            let _ = self.important_tx.send(WsEvent::Error {
+                session: self.session.clone(),
+                message: format!("saving why transcription stopped: {e}"),
+            });
+        }
+        let _ = self.important_tx.send(WsEvent::TranscriptionStopped {
+            session: self.session.clone(),
+            channels,
+            message,
+            at_ms,
+            audio_kept: self.audio_kept,
+        });
+    }
 }
 
 /// Close a session and forward everything it still produces.
@@ -2228,11 +2343,13 @@ async fn settle_session(
     ev_tx: &mpsc::UnboundedSender<(ChannelId, SttEvent)>,
     grace: Duration,
     finish_timeout: Duration,
-) {
+) -> Option<String> {
+    let mut last_error = None;
     let give_up = tokio::time::Instant::now() + finish_timeout;
     let finished = match tokio::time::timeout(grace, session.finish()).await {
         Ok(Ok(_)) => true,
         Ok(Err(e)) => {
+            last_error = Some(e.to_string());
             let _ = ev_tx.send((channel, SttEvent::Error(e.to_string())));
             true
         }
@@ -2246,9 +2363,12 @@ async fn settle_session(
     loop {
         match tokio::time::timeout_at(deadline, session.next_event()).await {
             Ok(Some(ev)) => {
+                if let SttEvent::Error(message) = &ev {
+                    last_error = Some(message.clone());
+                }
                 let _ = ev_tx.send((channel, ev));
             }
-            Ok(None) => return,
+            Ok(None) => return last_error,
             Err(_) => break,
         }
     }
@@ -2263,6 +2383,7 @@ async fn settle_session(
             )),
         ));
     }
+    last_error
 }
 
 /// Dictation's pipeline cuts finals only. An interim costs an inference that a
@@ -2722,6 +2843,70 @@ mod tests {
         let samples = samples_in(&path);
         let audio_at = samples.iter().position(|s| *s != 0).unwrap();
         assert!(audio_at > 590_000 * SAMPLES_PER_MS, "at sample {audio_at}");
+    }
+
+    /// Waits for a drain thread that should end by itself.
+    fn ends_soon(drain: std::thread::JoinHandle<()>) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !drain.is_finished() {
+            assert!(Instant::now() < deadline, "the drain is still running");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drain.join().unwrap();
+    }
+
+    #[test]
+    fn retained_audio_keeps_going_after_transcription_stops() {
+        let (mut ring, capture) = ring_capture();
+        let (wav, path) = retained("drain-orphan");
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let start = Instant::now();
+        let drain = spawn_drain(
+            capture,
+            stop.clone(),
+            move || start.elapsed().as_millis() as u64,
+            tx,
+            Some(wav),
+            vu_sink(),
+            broadcast::channel(IMPORTANT_CAPACITY).0,
+        );
+
+        drop(rx); // the transcription side is gone, say a refused key
+        for _ in 0..5 {
+            push_batch(&mut ring);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !drain.is_finished(),
+            "the audio stopped with the transcription"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        drain.join().unwrap();
+        let heard = samples_in(&path).iter().filter(|s| **s != 0).count();
+        assert!(
+            heard >= 4 * BATCH,
+            "only {heard} samples of the tone were kept"
+        );
+    }
+
+    #[test]
+    fn without_retained_audio_the_drain_ends_with_the_transcription() {
+        let (mut ring, capture) = ring_capture();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let drain = spawn_drain(
+            capture,
+            Arc::new(AtomicBool::new(false)),
+            || 0,
+            tx,
+            None::<RetainedAudio>,
+            vu_sink(),
+            broadcast::channel(IMPORTANT_CAPACITY).0,
+        );
+        drop(rx);
+        push_batch(&mut ring);
+        ends_soon(drain);
     }
 
     #[test]
@@ -3536,7 +3721,7 @@ mod tests {
         let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
         drop(batch_tx);
 
-        let shed = drive_channel(
+        let end = drive_channel(
             batch_rx,
             channel_pipeline(),
             Box::new(SheddingSession(inner)),
@@ -3546,8 +3731,12 @@ mod tests {
         )
         .await;
 
+        assert!(
+            end.stopped.is_none(),
+            "a closed capture side is an ordinary stop"
+        );
         assert_eq!(
-            shed,
+            end.shed,
             SttDrops {
                 chunks: 7,
                 finals: 2

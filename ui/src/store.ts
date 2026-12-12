@@ -1,5 +1,12 @@
 import { create } from 'zustand';
-import type { Health, SegmentInfo, SessionDetail, WsEvent } from './types';
+import type {
+  Health,
+  SegmentInfo,
+  SessionDetail,
+  TranscriptionStopped,
+  WsEvent,
+} from './types';
+import { transcriptionStoppedLine } from './words';
 
 // Normalized transcript state, two layers:
 //
@@ -56,6 +63,8 @@ interface AuricleState {
   latencyMs: number | null;
   deviceLost: string | null;
   lastError: string | null;
+  /** The live meeting's transcription stopped by itself. */
+  transcriptionStopped: TranscriptionStopped | null;
   /** Transient status line, e.g. a first-run model download blocking start. */
   notice: string | null;
   /**
@@ -212,6 +221,7 @@ export function liveStatus(s: AuricleState): string {
     engine,
     s.notice,
     s.activeSession && s.deviceLost && `Audio device lost: ${s.deviceLost}.`,
+    s.activeSession && s.transcriptionStopped && transcriptionStoppedLine(s.transcriptionStopped),
     s.activeSession && s.lastError && `Error: ${s.lastError}.`,
   ]
     .filter(Boolean)
@@ -234,6 +244,7 @@ export const useAuricle = create<AuricleState>((set, get) => ({
   latencyMs: null,
   deviceLost: null,
   lastError: null,
+  transcriptionStopped: null,
   notice: null,
   download: null,
   downloadFor: null,
@@ -385,6 +396,16 @@ export const useAuricle = create<AuricleState>((set, get) => ({
       case 'device_lost':
         set({ deviceLost: `${ev.channel}: ${ev.message}` });
         break;
+      case 'transcription_stopped':
+        set({
+          transcriptionStopped: {
+            channels: ev.channels,
+            message: ev.message,
+            at_ms: ev.at_ms,
+            audio_kept: ev.audio_kept,
+          },
+        });
+        break;
       case 'error':
         set({ lastError: ev.message });
         break;
@@ -439,6 +460,9 @@ export const useAuricle = create<AuricleState>((set, get) => ({
           sessionTitle: detail.title,
           sessionProvider: detail.stt_provider,
           liveStartedAtMs: detail.started_at * 1000,
+          // A meeting going on as audio only says so after a reload too.
+          transcriptionStopped:
+            (detail.meta['transcription_stopped'] as TranscriptionStopped | undefined) ?? null,
         });
         get().loadFinals(detail.transcript);
       }
@@ -461,6 +485,7 @@ export const useAuricle = create<AuricleState>((set, get) => ({
       latencyMs: null,
       deviceLost: null,
       lastError: null,
+      transcriptionStopped: null,
       notice: null,
       download: null,
       droppedPartials: 0,

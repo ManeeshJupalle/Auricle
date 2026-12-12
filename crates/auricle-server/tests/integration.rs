@@ -1838,3 +1838,122 @@ async fn full_session_via_rest_and_ws() {
         400
     );
 }
+
+// ---------- a provider that refuses the key once audio arrives ----------
+
+struct RefusingProvider;
+
+struct RefusingSession {
+    tx: Option<mpsc::UnboundedSender<SttEvent>>,
+    rx: mpsc::UnboundedReceiver<SttEvent>,
+}
+
+#[async_trait]
+impl SttProvider for RefusingProvider {
+    fn id(&self) -> &'static str {
+        "refusing"
+    }
+    fn kind(&self) -> SttKind {
+        SttKind::Local
+    }
+    async fn start_session(&self, _cfg: &SessionCfg) -> Result<Box<dyn SttSession>> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        Ok(Box::new(RefusingSession { tx: Some(tx), rx }))
+    }
+}
+
+#[async_trait]
+impl SttSession for RefusingSession {
+    async fn feed(&mut self, _chunk: AudioChunk) -> Result<()> {
+        // The first audio meets the refusal, and the worker is gone after it.
+        match self.tx.take() {
+            Some(tx) => {
+                let _ = tx.send(SttEvent::Error(
+                    "HTTP 401 from the fake; check the API key and model. Not retrying".into(),
+                ));
+                Ok(())
+            }
+            None => Err(auricle_core::Error::Stt("the worker is gone".into())),
+        }
+    }
+    async fn next_event(&mut self) -> Option<SttEvent> {
+        self.rx.recv().await
+    }
+    async fn finish(&mut self) -> Result<Vec<Segment>> {
+        self.rx.close();
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn a_refused_key_ends_the_meeting_and_says_why() {
+    let engine = Engine::new(EngineOptions {
+        cfg: Config::default(),
+        data_root: temp_root("refused"),
+        provider_override: Some(Arc::new(RefusingProvider)),
+    })
+    .unwrap();
+    let app = build_router(engine.clone(), None);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (ws, _) = tokio_tungstenite::connect_async(base.replace("http://", "ws://") + "/ws/live")
+        .await
+        .unwrap();
+    let (_, mut ws_rx) = ws.split();
+    let heard = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let sink = heard.clone();
+    tokio::spawn(async move {
+        while let Some(Ok(msg)) = ws_rx.next().await {
+            if let tokio_tungstenite::tungstenite::Message::Text(t) = msg {
+                let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == "transcription_stopped" {
+                    sink.lock().unwrap().push(v);
+                }
+            }
+        }
+    });
+
+    // The fixture plays on the loopback channel only, so only it is refused.
+    let id = start_fixture_session(&engine, Some("refused")).await;
+
+    // Nobody stops it: without audio kept, the meeting ends by itself.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while engine.active_session().is_some() {
+        assert!(std::time::Instant::now() < deadline, "the meeting ran on");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let detail: serde_json::Value = reqwest::get(format!("{base}/api/v1/sessions/{id}"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let saved = &detail["meta"]["transcription_stopped"];
+    assert_eq!(
+        saved["channels"],
+        serde_json::json!(["loopback"]),
+        "{detail}"
+    );
+    assert!(
+        saved["message"].as_str().unwrap().contains("API key"),
+        "{saved}"
+    );
+    assert_eq!(saved["audio_kept"], false);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while heard.lock().unwrap().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no transcription_stopped event"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let events = heard.lock().unwrap().clone();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["session"], id.as_str());
+    assert_eq!(events[0]["channels"], saved["channels"]);
+    assert_eq!(events[0]["message"], saved["message"]);
+}

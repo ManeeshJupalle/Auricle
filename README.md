@@ -241,7 +241,13 @@ first use, SHA-256 verified.
   and recordings; see [Privacy and transparency](#privacy-and-transparency).
 - If an engine the app started dies, the app says so and restarts it, up to
   five tries in a row; a recording that was running is closed as interrupted,
-  not resumed, and an `auricle serve` you started yourself is left alone.
+  not resumed, and the notice says the recording ended. An `auricle serve`
+  you started yourself is left alone.
+- If transcription stops by itself mid-meeting, say a cloud key is refused or
+  runs out of credit, the app says so with the provider's reason, and so does
+  the meeting in the dashboard, then and afterwards. With **Keep audio
+  recordings** on, the audio goes on recording until you stop; without it, the
+  recording ends.
 - Quitting during the app's own recording takes a second Quit within 10
   seconds, which stops it; a recording it doesn't own keeps running.
 - The app checks for updates on launch and from the tray; every update is
@@ -409,7 +415,8 @@ Attendee's (API-first, swappable STT) and ships them as one lightweight daemon.
   hard kill leaves them playable up to the last flush. A channel's file stops,
   with an `error` event, when its padding would pass 12 h in total, because
   resuming without it would misalign playback, or at a 36 h track length, near
-  the most one WAV can hold. The transcript carries on.
+  the most one WAV can hold. The transcript carries on. The other way round
+  too: if transcription stops, retained audio keeps going until the stop.
 - With Deepgram, a short line's final can land 1.5 s or more after the speech
   ends: the server can sit on it until asked, and Auricle asks 1.5 s after the
   last audio. Audio Deepgram never answers is replayed once on a new connection,

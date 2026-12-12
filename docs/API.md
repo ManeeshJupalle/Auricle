@@ -825,6 +825,7 @@ Event types:
 | `answer_done` | ask_id, usage | an ask completed; `usage` when the provider reported tokens |
 | `ask_error` | ask_id, message | an ask failed (upstream LLM error, screen capture failure) |
 | `device_lost` | session, channel, message | a capture device failed mid-session; sent within about a second, once per channel. The session keeps running on the other channel and the lost device is not reopened |
+| `transcription_stopped` | session, channels, message, at_ms, audio_kept | a meeting's transcription stopped by itself: a cloud key refused (Deepgram, or HTTP 401–404 from a Groq or OpenAI-compatible endpoint) or a provider that went away. Sent once per channel that stops; `channels` lists every channel stopped so far, `at_ms` is the session time of the first stop, and `message` is the provider's reason. With `audio_kept` the session goes on recording audio until it is stopped; without, it ends by itself once both channels have stopped. Also saved as `meta.transcription_stopped` (see [Crash recovery](#crash-recovery)) |
 | `error` | session, message | recoverable engine/provider errors; `session` is empty on a stream-lag notice |
 | `lag` | dropped_partials, dropped_answer_deltas | sent to a slow consumer after partials or answer fragments were dropped for it; both are running totals for the connection |
 
@@ -997,3 +998,7 @@ them alone. Captured after a real `taskkill /F` mid-session and restart:
 $ curl http://127.0.0.1:4820/api/v1/sessions/s19f3102fb19
 {"ended_at":1783233740,…,"meta":{…,"interrupted":true},"transcript":[…12 segments persisted before the kill…]}
 ```
+
+A session whose transcription stopped by itself keeps
+`meta.transcription_stopped`: the same `channels`, `message`, `at_ms` and
+`audio_kept` as the `transcription_stopped` event.

@@ -463,6 +463,25 @@ describe('reconnect resync', () => {
     useAuricle.getState().endResync(null);
   });
 
+  it('a reload mid-meeting still says that transcription stopped', async () => {
+    const stopped = {
+      channels: ['mic', 'loopback'],
+      message: 'HTTP 401',
+      at_ms: 1,
+      audio_kept: true,
+    };
+    vi.spyOn(api, 'health').mockResolvedValue(health('s8'));
+    vi.spyOn(api, 'session').mockResolvedValue({
+      ...detail(),
+      id: 's8',
+      meta: { transcription_stopped: stopped },
+    });
+
+    await resync(() => true);
+
+    expect(useAuricle.getState().transcriptionStopped).toEqual(stopped);
+  });
+
   it('a different session does not inherit the previous one\'s banners', async () => {
     useAuricle.setState({ activeSession: 's6', deviceLost: 'mic: unplugged', lastError: 'old' });
     vi.spyOn(api, 'health').mockResolvedValue(health('s7'));
@@ -520,6 +539,24 @@ describe('screen reader status', () => {
     expect(status()).toBe('Not recording.');
     useAuricle.setState({ conn: 'reconnecting' });
     expect(status()).toContain('reconnecting');
+  });
+
+  it('says when transcription stops by itself, until the next meeting', () => {
+    apply({ type: 'session_started', session: 's1', title: 'T', stt_provider: 'x' });
+    apply({
+      type: 'transcription_stopped',
+      session: 's1',
+      channels: ['mic', 'loopback'],
+      message: 'HTTP 401; check the API key',
+      at_ms: 5000,
+      audio_kept: true,
+    });
+    expect(useAuricle.getState().transcriptionStopped?.audio_kept).toBe(true);
+    expect(status()).toContain('Transcription stopped: HTTP 401; check the API key.');
+    expect(status()).toContain('still being recorded');
+
+    apply({ type: 'session_started', session: 's2', title: 'T', stt_provider: 'x' });
+    expect(useAuricle.getState().transcriptionStopped).toBeNull();
   });
 
   it('carries device and engine errors while the session is active', () => {

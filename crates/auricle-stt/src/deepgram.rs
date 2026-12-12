@@ -621,12 +621,14 @@ async fn worker_loop(
 
         let ws = match connect(&api_key, &url).await {
             Ok(ws) => ws,
+            // Why goes last: the engine reads a worker's last word as the
+            // reason its transcription stopped.
             Err(ConnectError::Rejected(reason)) => {
+                report_undelivered(&ev_tx, &pending, &replay, &dropped);
                 let _ = ev_tx.send(SttEvent::Error(format!(
                     "deepgram rejected the connection ({reason}); check the API key and \
                      model. Not retrying"
                 )));
-                report_undelivered(&ev_tx, &pending, &replay, &dropped);
                 return;
             }
             Err(ConnectError::Failed(e)) => {
@@ -1318,7 +1320,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auth_failure_is_surfaced_once_and_never_retried() {
+    async fn auth_failure_is_surfaced_once_last_and_never_retried() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let attempts = Arc::new(AtomicU32::new(0));
@@ -1335,15 +1337,21 @@ mod tests {
         let mut session = open_session(addr).await;
         session.feed(chunk(0, 100)).await.unwrap();
 
-        match next_event(&mut session).await {
-            Some(SttEvent::Error(e)) => {
-                assert!(e.contains("401"), "{e}");
-                assert!(e.contains("Not retrying"), "{e}");
+        // The worker is gone, so the session ends rather than idling, and its
+        // last word is why: what the engine shows as the reason.
+        let mut errors = Vec::new();
+        while let Some(ev) = next_event(&mut session).await {
+            if let SttEvent::Error(e) = ev {
+                errors.push(e);
             }
-            other => panic!("expected the auth error, got {other:?}"),
         }
-        // The worker is gone, so the session ends rather than idling.
-        while next_event(&mut session).await.is_some() {}
+        let refused: Vec<_> = errors.iter().filter(|e| e.contains("401")).collect();
+        assert_eq!(refused.len(), 1, "{errors:?}");
+        let last = errors.last().unwrap();
+        assert!(
+            last.contains("401") && last.contains("Not retrying"),
+            "{errors:?}"
+        );
         tokio::time::sleep(INITIAL_BACKOFF * 5).await;
         assert_eq!(attempts.load(Ordering::SeqCst), 1, "no retries");
         assert!(session.feed(chunk(100, 100)).await.is_err());

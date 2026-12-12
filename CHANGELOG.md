@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **A refused cloud key no longer loses the meeting quietly.** When
+  Deepgram refused a key, the meeting ended as if you had stopped it, and the
+  reason vanished with it; with Groq or an OpenAI-compatible endpoint, every
+  chunk failed for the whole meeting and nothing was saved. Now a refused key
+  (HTTP 401–404) stops transcription at once, the app raises a notice with the
+  provider's reason, and the meeting in the dashboard keeps saying what
+  happened and when. With **Keep audio recordings** on, the audio goes on
+  recording until you stop: it used to stop with the transcription.
+- **A crash notice says the recording ended.** "The engine stopped
+  unexpectedly" now adds that it ended your recording, when one was running.
+
 ## 0.5.6 — 2026-12-11
 
 - **The copilot answers in seconds with a local model.** An ask read the last

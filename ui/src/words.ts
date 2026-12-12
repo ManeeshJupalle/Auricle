@@ -1,5 +1,7 @@
 // How the interface says things. The API's ids stay in the API.
 
+import type { TranscriptionStopped } from './types';
+
 const PROVIDER_NAMES: Record<string, string> = {
   'whisper-local': 'Whisper',
   deepgram: 'Deepgram',
@@ -8,6 +10,32 @@ const PROVIDER_NAMES: Record<string, string> = {
   'openai-compat': 'OpenAI-compatible',
   ollama: 'Ollama',
 };
+
+/**
+ * What a meeting whose transcription stopped by itself says about it. `at` is
+ * the session time it stopped, for a meeting that is over; without it, the
+ * stop is happening now.
+ */
+export function transcriptionStoppedLine(t: TranscriptionStopped, at?: string): string {
+  const both = t.channels.length > 1;
+  const which = both
+    ? 'Transcription'
+    : t.channels[0] === 'mic'
+      ? 'Transcription of your microphone'
+      : 'Transcription of system audio';
+  const why = t.message.replace(/\.?$/, '.');
+  if (at === undefined) {
+    return t.audio_kept
+      ? `${which} stopped: ${why} The audio is still being recorded until you stop.`
+      : `${which} stopped: ${why}`;
+  }
+  const after = t.audio_kept
+    ? ' The audio was kept to the end.'
+    : both
+      ? ' Nothing after that was transcribed.'
+      : '';
+  return `${which} stopped at ${at}: ${why}${after}`;
+}
 
 /** A provider as a person would name it. An id we don't know is shown as it is. */
 export const providerName = (id: string): string => PROVIDER_NAMES[id] ?? id;

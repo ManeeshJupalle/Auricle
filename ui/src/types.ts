@@ -27,8 +27,23 @@ export type WsEvent =
   | { type: 'dictation_started'; id: string; provider: string }
   | { type: 'dictation_stopped'; id: string }
   | { type: 'device_lost'; session: string; channel: string; message: string }
+  | ({ type: 'transcription_stopped'; session: string } & TranscriptionStopped)
   | { type: 'error'; session: string; message: string }
   | { type: 'lag'; dropped_partials: number };
+
+/**
+ * A meeting's transcription stopped by itself, say on a refused key. Sent as
+ * an event, and kept in the session's meta as `transcription_stopped`.
+ */
+export interface TranscriptionStopped {
+  /** Every channel stopped so far: 'mic', 'loopback', or both. */
+  channels: string[];
+  message: string;
+  /** Session time of the first channel's stop. */
+  at_ms: number;
+  /** The recording carries on as audio until it is stopped. */
+  audio_kept: boolean;
+}
 
 export interface Health {
   status: string;

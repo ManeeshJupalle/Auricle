@@ -117,6 +117,40 @@ pub fn is_busy(health: &serde_json::Value) -> bool {
     health["state"] != "idle"
 }
 
+/// The notice for a meeting whose transcription stopped by itself, from the
+/// engine's `transcription_stopped` event: the session it is about, and what
+/// to say. None for any other event.
+pub fn transcription_notice(event: &serde_json::Value) -> Option<(String, String)> {
+    if event["type"] != "transcription_stopped" {
+        return None;
+    }
+    let session = event["session"].as_str()?.to_string();
+    let why = event["message"]
+        .as_str()
+        .unwrap_or("")
+        .trim_end_matches('.');
+    let next = if event["audio_kept"] == true {
+        "The audio is still being recorded until you stop."
+    } else {
+        "The dashboard shows what was saved."
+    };
+    Some((session, format!("Transcription stopped: {why}. {next}")))
+}
+
+/// What to say when the engine died and is being started again. A recording
+/// does not survive that, and someone in a call would assume it carried on.
+pub fn crash_notice(was_recording: bool, last_error: &str) -> String {
+    if was_recording {
+        format!(
+            "The engine stopped unexpectedly, which ended your recording. What was \
+             transcribed until then is saved. Restarting it… Start a new recording once it \
+             is back. {last_error}"
+        )
+    } else {
+        format!("The engine stopped unexpectedly. Restarting it… {last_error}")
+    }
+}
+
 /// The tray tooltip for what a probe found.
 pub fn tray_tooltip(probe: &Probe) -> &'static str {
     match probe {
@@ -1015,6 +1049,45 @@ pub(crate) mod tests {
             Probe::Squatter
         );
         assert_eq!(probe(&client, &closed_port()).await, Probe::Down);
+    }
+
+    #[test]
+    fn a_stopped_transcription_is_told_with_its_reason() {
+        let event = |audio_kept: bool| {
+            serde_json::json!({
+                "type": "transcription_stopped",
+                "session": "s1",
+                "channels": ["mic", "loopback"],
+                "message": "HTTP 401 from Groq; check the API key and model. Not retrying",
+                "at_ms": 5000,
+                "audio_kept": audio_kept,
+            })
+        };
+        assert_eq!(
+            transcription_notice(&event(false)),
+            Some((
+                "s1".to_string(),
+                "Transcription stopped: HTTP 401 from Groq; check the API key and model. \
+                 Not retrying. The dashboard shows what was saved."
+                    .to_string()
+            ))
+        );
+        let (_, kept) = transcription_notice(&event(true)).unwrap();
+        assert!(
+            kept.ends_with("still being recorded until you stop."),
+            "{kept}"
+        );
+        let other = serde_json::json!({ "type": "error", "session": "s1", "message": "x" });
+        assert_eq!(transcription_notice(&other), None);
+    }
+
+    #[test]
+    fn a_crash_says_when_it_ended_a_recording() {
+        let during = crash_notice(true, "panicked at x");
+        assert!(during.contains("ended your recording"), "{during}");
+        assert!(during.ends_with("panicked at x"), "{during}");
+        let idle = crash_notice(false, "panicked at x");
+        assert!(!idle.contains("recording"), "{idle}");
     }
 
     #[test]

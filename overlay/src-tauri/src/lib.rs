@@ -24,9 +24,10 @@ mod ws;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures_util::future::AbortHandle;
 use serde::Deserialize;
 use serde_json::json;
 use tauri::ipc::Channel;
@@ -746,6 +747,10 @@ async fn watch_engine(app: tauri::AppHandle) {
     let mut warned = None;
     let mut last_error = String::new();
     let mut tooltip = "";
+    // As of the last probe that found the engine: what a crash would end.
+    let mut was_recording = false;
+    let mut stops: Option<(AbortHandle, Arc<AtomicBool>)> = None;
+    let told = Arc::new(Mutex::new(None));
 
     loop {
         let probe = engine::probe(http, base).await;
@@ -755,6 +760,22 @@ async fn watch_engine(app: tauri::AppHandle) {
                 let _ = tray.set_tooltip(Some(wanted_tooltip));
             }
             tooltip = wanted_tooltip;
+        }
+        if let engine::Probe::Engine(health) = &probe {
+            was_recording = health["state"] == "recording";
+            if stops
+                .as_ref()
+                .is_none_or(|(_, ended)| ended.load(Ordering::SeqCst))
+            {
+                stops = Some(listen_for_stops(
+                    &app,
+                    http.clone(),
+                    base.to_string(),
+                    told.clone(),
+                ));
+            }
+        } else if let Some((listener, _)) = stops.take() {
+            listener.abort();
         }
 
         if !state.engine_hold.load(Ordering::SeqCst) {
@@ -796,14 +817,9 @@ async fn watch_engine(app: tauri::AppHandle) {
                             last_error = engine::log_tail(&dir);
                             engine::clear_pid(&dir);
                             if watch.notice_due(Instant::now()) {
-                                notify(
-                                    &app,
-                                    format!(
-                                        "The engine stopped unexpectedly. Restarting it… \
-                                         {last_error}"
-                                    ),
-                                );
+                                notify(&app, engine::crash_notice(was_recording, &last_error));
                             }
+                            was_recording = false;
                         }
                         spawned_here = true;
                         match engine::attach_or_spawn(http, base, &exe, &dir).await {
@@ -833,6 +849,38 @@ async fn watch_engine(app: tauri::AppHandle) {
             }
         }
     }
+}
+
+/// Hears the engine's events while it is up, for a meeting's transcription
+/// stopping by itself. The dashboard says so too, but it may not be open, and
+/// the person is likely in the call rather than in Auricle. Always on rather
+/// than per recording: a refused key can end a meeting before a probe has
+/// seen it start. Returns the way to stop it, and whether it has ended.
+fn listen_for_stops(
+    app: &tauri::AppHandle,
+    http: reqwest::Client,
+    base: String,
+    told: Arc<Mutex<Option<String>>>,
+) -> (AbortHandle, Arc<AtomicBool>) {
+    let (handle, registration) = AbortHandle::new_pair();
+    let ended = Arc::new(AtomicBool::new(false));
+    let (app, done) = (app.clone(), ended.clone());
+    tauri::async_runtime::spawn(async move {
+        let _ = ws::listen(&http, &base, registration, |event| {
+            let Some((session, notice)) = engine::transcription_notice(&event) else {
+                return;
+            };
+            // Once a meeting: each channel that stops sends its own.
+            let mut last = told.lock().unwrap();
+            if last.as_deref() != Some(session.as_str()) {
+                *last = Some(session);
+                notify(&app, notice);
+            }
+        })
+        .await;
+        done.store(true, Ordering::SeqCst);
+    });
+    (handle, ended)
 }
 
 /// A dashboard is on its way: a second launch during the engine wait below

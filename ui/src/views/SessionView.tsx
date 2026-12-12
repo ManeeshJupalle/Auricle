@@ -23,13 +23,20 @@ import {
   providerPlace,
   providerWhere,
   templateName,
+  transcriptionStoppedLine,
   withoutRepeatedTitle,
 } from '../words';
 
 const reducedMotion =
   typeof window.matchMedia === 'function' &&
   window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-import type { AskInfo, LlmProviderInfo, SessionDetail, TemplateInfo } from '../types';
+import type {
+  AskInfo,
+  LlmProviderInfo,
+  SessionDetail,
+  TemplateInfo,
+  TranscriptionStopped,
+} from '../types';
 
 function fmtLongDate(unixSecs: number): string {
   return new Date(unixSecs * 1000).toLocaleString(undefined, {
@@ -93,6 +100,7 @@ export function SessionView({
   const latencyMs = useAuricle((s) => s.latencyMs);
   const deviceLost = useAuricle((s) => s.deviceLost);
   const lastError = useAuricle((s) => s.lastError);
+  const liveStopped = useAuricle((s) => s.transcriptionStopped);
 
   const sessionsVersion = useAuricle((s) => s.sessionsVersion);
   const isLive = activeSession === sessionId;
@@ -327,6 +335,9 @@ export function SessionView({
   );
 
   const interrupted = (detail?.meta as Record<string, unknown> | undefined)?.['interrupted'] === true;
+  const savedStopped = (detail?.meta as Record<string, unknown> | undefined)?.[
+    'transcription_stopped'
+  ] as TranscriptionStopped | undefined;
   const loadFailed = !isLive && !detail && error !== null;
 
   const retry = () => {
@@ -595,7 +606,18 @@ export function SessionView({
             <div className="banner">{error}</div>
           ))}
       </div>
-      {!error && isLive && lastError && <div className="banner">{lastError}</div>}
+      {!error && isLive && liveStopped && (
+        <div className="banner">
+          <span>{transcriptionStoppedLine(liveStopped)}</span>
+        </div>
+      )}
+      {/* The stop's own error says the same thing less plainly. */}
+      {!error && isLive && !liveStopped && lastError && <div className="banner">{lastError}</div>}
+      {!isLive && savedStopped && (
+        <div className="banner passing">
+          <span>{transcriptionStoppedLine(savedStopped, fmtTs(savedStopped.at_ms))}</span>
+        </div>
+      )}
       {interrupted && (
         <div className="banner passing">
           <span>
