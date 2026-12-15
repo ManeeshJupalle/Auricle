@@ -137,6 +137,34 @@ pub fn transcription_notice(event: &serde_json::Value) -> Option<(String, String
     Some((session, format!("Transcription stopped: {why}. {next}")))
 }
 
+/// The notice for a side of a meeting that isn't recorded, from the engine's
+/// `device_lost` event: lost mid-meeting, or with no device at the start.
+/// Worded as the dashboard words it. Keyed by session and side, as each side
+/// says so once.
+pub fn device_notice(event: &serde_json::Value) -> Option<(String, String)> {
+    if event["type"] != "device_lost" {
+        return None;
+    }
+    let session = event["session"].as_str()?;
+    let channel = event["channel"].as_str()?;
+    let side = if channel == "mic" {
+        ""
+    } else {
+        "System audio: "
+    };
+    let what = event["message"]
+        .as_str()
+        .unwrap_or("")
+        .trim_end_matches('.');
+    Some((
+        format!("{session}/{channel}"),
+        format!(
+            "Audio device lost. {side}{what}. Reconnect it, then start a new recording to \
+             capture that side again."
+        ),
+    ))
+}
+
 /// What to say when the engine died and is being started again. A recording
 /// does not survive that, and someone in a call would assume it carried on.
 pub fn crash_notice(was_recording: bool, last_error: &str) -> String {
@@ -1079,6 +1107,36 @@ pub(crate) mod tests {
         );
         let other = serde_json::json!({ "type": "error", "session": "s1", "message": "x" });
         assert_eq!(transcription_notice(&other), None);
+    }
+
+    #[test]
+    fn a_device_left_out_is_told_once_per_side() {
+        let event = serde_json::json!({
+            "type": "device_lost",
+            "session": "s1",
+            "channel": "mic",
+            "message": "no microphone could be opened (none), so only system audio is recorded",
+        });
+        assert_eq!(
+            device_notice(&event),
+            Some((
+                "s1/mic".to_string(),
+                "Audio device lost. no microphone could be opened (none), so only system audio \
+                 is recorded. Reconnect it, then start a new recording to capture that side \
+                 again."
+                    .to_string()
+            ))
+        );
+        let loopback = serde_json::json!({
+            "type": "device_lost", "session": "s1", "channel": "loopback", "message": "gone.",
+        });
+        let (key, text) = device_notice(&loopback).unwrap();
+        assert_eq!(key, "s1/loopback");
+        assert!(
+            text.starts_with("Audio device lost. System audio: gone. Reconnect"),
+            "{text}"
+        );
+        assert_eq!(device_notice(&serde_json::json!({ "type": "error" })), None);
     }
 
     #[test]

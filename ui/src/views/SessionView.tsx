@@ -210,8 +210,10 @@ export function SessionView({
     return { rows, ...buildTurns(order, rows) };
   }, [detail]);
 
-  const hasAudio = !isLive && detail?.meta != null && typeof detail.meta === 'object'
-    && (detail.meta as Record<string, unknown>)['audio'] != null;
+  const audioFiles = (detail?.meta as Record<string, unknown> | undefined)?.['audio'] as
+    | Record<string, unknown>
+    | undefined;
+  const hasAudio = !isLive && audioFiles != null;
 
   // The session map spans the recording, so it needs the wall-clock
   // duration — a transcript that ends early still leaves trailing silence.
@@ -680,6 +682,10 @@ export function SessionView({
           <AudioBar
             ref={audioRef}
             sessionId={sessionId}
+            tracks={{
+              mic: audioFiles?.['mic'] != null,
+              loopback: audioFiles?.['loopback'] != null,
+            }}
             onTime={followAudio}
             following={following || currentTurn === null}
             onFollow={() => setFollowing(true)}

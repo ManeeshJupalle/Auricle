@@ -35,6 +35,8 @@ const PROMPT_MAX_GAP_MS: u64 = 30_000;
 pub struct WhisperLocalProvider {
     ctx: Arc<WhisperContext>,
     n_threads: i32,
+    /// The card it runs on, if not the CPU.
+    gpu: Option<String>,
 }
 
 impl WhisperLocalProvider {
@@ -67,6 +69,7 @@ impl WhisperLocalProvider {
         Ok(WhisperLocalProvider {
             ctx: Arc::new(ctx),
             n_threads,
+            gpu: gpu.map(|(_, name)| name.to_string()),
         })
     }
 }
@@ -123,6 +126,10 @@ const IGPU: sys::ggml_backend_dev_type = sys::ggml_backend_dev_type_GGML_BACKEND
 impl SttProvider for WhisperLocalProvider {
     fn id(&self) -> &'static str {
         "whisper-local"
+    }
+
+    fn gpu(&self) -> Option<&str> {
+        self.gpu.as_deref()
     }
 
     fn kind(&self) -> SttKind {

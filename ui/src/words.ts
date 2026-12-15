@@ -37,6 +37,24 @@ export function transcriptionStoppedLine(t: TranscriptionStopped, at?: string): 
   return `${which} stopped at ${at}: ${why}${after}`;
 }
 
+/**
+ * Why the graphics card is off, from the engine's `gpu_turned_off` setting:
+ * it turns the card off itself when the engine before it died transcribing on
+ * one. Null when it didn't.
+ */
+export function gpuTurnedOffNote(turnedOff: unknown): string | null {
+  const t = turnedOff as { at?: unknown; gpu?: unknown } | null | undefined;
+  if (typeof t?.at !== 'number' || typeof t.gpu !== 'string') return null;
+  const day = new Date(t.at * 1000).toLocaleDateString(undefined, {
+    month: 'short',
+    day: 'numeric',
+  });
+  return (
+    `Turned off on ${day}: Auricle stopped while transcribing on ${t.gpu}, most likely a ` +
+    'graphics driver fault, so it now uses the processor. Turn it back on to try the card again.'
+  );
+}
+
 /** A provider as a person would name it. An id we don't know is shown as it is. */
 export const providerName = (id: string): string => PROVIDER_NAMES[id] ?? id;
 

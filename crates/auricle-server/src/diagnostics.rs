@@ -73,6 +73,12 @@ pub fn install_panic_hook(dir: PathBuf) {
     }));
 }
 
+/// Record a crash found after the fact, one that left no panic to hook: the
+/// process was ended from inside a library, say.
+pub fn record(dir: &Path, message: &str) {
+    append_record(dir, &crash_record(message, "", "", ""));
+}
+
 /// The most recent crash records under `dir`, newest first (empty if none).
 pub fn recent_crashes(dir: &Path, limit: usize) -> Vec<serde_json::Value> {
     let Ok(content) = std::fs::read_to_string(dir.join(FILE)) else {

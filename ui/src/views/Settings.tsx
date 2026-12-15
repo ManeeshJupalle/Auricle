@@ -4,7 +4,7 @@ import { SecretField } from '../components/SecretField';
 import { canPick, firstUseNote } from '../components/Sidebar';
 import { useAuricle } from '../store';
 import { applyTheme, currentTheme, type Theme } from '../theme';
-import { ollamaPlace, providerName } from '../words';
+import { gpuTurnedOffNote, ollamaPlace, providerName } from '../words';
 import type {
   DeviceInfo,
   LlmProviderInfo,
@@ -253,6 +253,22 @@ export function Settings() {
           </select>
           {saved === 'whisper_model' && <span className="saved">Saved</span>}
         </label>
+        <label className="toggle">
+          <input
+            type="checkbox"
+            checked={settings['use_gpu'] !== false}
+            onChange={(e) =>
+              save(e.target.checked ? { use_gpu: true, gpu_turned_off: null } : { use_gpu: false })
+            }
+          />
+          <span>Use the graphics card</span>
+          {saved === 'use_gpu' && <span className="saved">Saved</span>}
+        </label>
+        <p className="note">
+          {(settings['use_gpu'] === false && gpuTurnedOffNote(settings['gpu_turned_off'])) ||
+            'On by default. Local Whisper runs on a dedicated graphics card when the PC has one, ' +
+              'and on the processor otherwise. A change applies from the next recording.'}
+        </p>
         <label>
           <span>Language</span>
           <select

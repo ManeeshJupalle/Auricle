@@ -261,7 +261,10 @@ first use, SHA-256 verified.
 - Your clipboard is put back once the target app has actually read the text;
   if it never does, the text stays on your clipboard and the pill says so. If
   another program holds the clipboard, or something else is copied before the
-  paste is read, the text is lost, and the pill says that too. `Esc` cancels.
+  paste is read, the paste fails, and the pill says that too. `Esc` cancels.
+- Tray → **Copy last dictation** puts your last dictated text back on the
+  clipboard, for a paste that failed or text copied over since. It is held in
+  memory only, until your next dictation or until the app quits.
 - Prefer press-to-start, press-to-paste? Put `[dictation]` / `mode = "toggle"`
   in `%LOCALAPPDATA%\auricle\overlay.toml` (the key is `[hotkeys] dictate`).
 - Tray → **Dictation setup** checks the hotkey, the engine, and which provider
@@ -408,8 +411,13 @@ Attendee's (API-first, swappable STT) and ships them as one lightweight daemon.
   measured, not assumed).
 - Two-channel speaker labels come free from the capture topology.
 - A capture device that fails mid-session is reported within about a second,
-  on the WebSocket and as a banner in the dashboard. The session keeps running
-  on the other channel; the lost device is not reopened.
+  on the WebSocket, as a banner in the dashboard, and by the app. The session
+  keeps running on the other channel; the lost device is not reopened.
+- A chosen device that isn't there when a recording starts, say a headset
+  left in a bag, is replaced by the system default, and a side with no device
+  at all is left out: a desktop with no mic still records the call. Either
+  way the dashboard says so, and the app too when a side is left out. A
+  recording is refused only when neither side opens.
 - Retained audio follows the session timeline: gaps are padded with silence so
   playback lines up with the transcript, and files are flushed every 5 s, so a
   hard kill leaves them playable up to the last flush. A channel's file stops,
@@ -534,8 +542,11 @@ A Deepgram final after a pause can take longer than this median: see
   when the PC has one with a Vulkan driver (NVIDIA, AMD, or Intel Arc), and
   that is over ten times faster. Integrated graphics aren't used: they share
   the CPU's memory, and none has been measured against the CPU yet. To keep
-  it on the CPU, set `use_gpu = false` under `[stt.whisper-local]` in
-  `auricle.toml`.
+  it on the CPU, turn off **Use the graphics card** in Settings, or set
+  `use_gpu = false` under `[stt.whisper-local]` in `auricle.toml`. A
+  graphics driver fault ends the engine outright, and the app restarts it; if
+  that happens while it is transcribing on the card, it turns the card off
+  itself, and Settings says when and why.
 - **`base.en`, the default local model, is English-only, and so is
   `small.en`.** Both ignore the language setting, and a session that asks them
   for another language warns you. For other languages, pick the `base` or

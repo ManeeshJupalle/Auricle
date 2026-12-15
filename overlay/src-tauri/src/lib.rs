@@ -22,6 +22,7 @@ mod pill;
 mod sse;
 mod ws;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -83,6 +84,8 @@ struct AppState {
     quit_guard: Mutex<engine::QuitGuard>,
     /// Whether the dictate hotkey is live, and why not, for the setup check.
     dictation_hotkey: Mutex<Result<(), String>>,
+    /// The last text dictated, for the tray's Copy last dictation.
+    last_dictation: Arc<Mutex<Option<String>>>,
 }
 
 impl AppState {
@@ -749,8 +752,8 @@ async fn watch_engine(app: tauri::AppHandle) {
     let mut tooltip = "";
     // As of the last probe that found the engine: what a crash would end.
     let mut was_recording = false;
-    let mut stops: Option<(AbortHandle, Arc<AtomicBool>)> = None;
-    let told = Arc::new(Mutex::new(None));
+    let mut notices: Option<(AbortHandle, Arc<AtomicBool>)> = None;
+    let told = Arc::new(Mutex::new(HashSet::new()));
 
     loop {
         let probe = engine::probe(http, base).await;
@@ -763,18 +766,18 @@ async fn watch_engine(app: tauri::AppHandle) {
         }
         if let engine::Probe::Engine(health) = &probe {
             was_recording = health["state"] == "recording";
-            if stops
+            if notices
                 .as_ref()
                 .is_none_or(|(_, ended)| ended.load(Ordering::SeqCst))
             {
-                stops = Some(listen_for_stops(
+                notices = Some(listen_for_notices(
                     &app,
                     http.clone(),
                     base.to_string(),
                     told.clone(),
                 ));
             }
-        } else if let Some((listener, _)) = stops.take() {
+        } else if let Some((listener, _)) = notices.take() {
             listener.abort();
         }
 
@@ -851,29 +854,30 @@ async fn watch_engine(app: tauri::AppHandle) {
     }
 }
 
-/// Hears the engine's events while it is up, for a meeting's transcription
-/// stopping by itself. The dashboard says so too, but it may not be open, and
+/// Hears the engine's events while it is up, for what a meeting loses on the
+/// way: its transcription stopping by itself, or a side not recorded from the
+/// device asked for. The dashboard says so too, but it may not be open, and
 /// the person is likely in the call rather than in Auricle. Always on rather
 /// than per recording: a refused key can end a meeting before a probe has
 /// seen it start. Returns the way to stop it, and whether it has ended.
-fn listen_for_stops(
+fn listen_for_notices(
     app: &tauri::AppHandle,
     http: reqwest::Client,
     base: String,
-    told: Arc<Mutex<Option<String>>>,
+    told: Arc<Mutex<HashSet<String>>>,
 ) -> (AbortHandle, Arc<AtomicBool>) {
     let (handle, registration) = AbortHandle::new_pair();
     let ended = Arc::new(AtomicBool::new(false));
     let (app, done) = (app.clone(), ended.clone());
     tauri::async_runtime::spawn(async move {
         let _ = ws::listen(&http, &base, registration, |event| {
-            let Some((session, notice)) = engine::transcription_notice(&event) else {
+            let Some((key, notice)) =
+                engine::transcription_notice(&event).or_else(|| engine::device_notice(&event))
+            else {
                 return;
             };
-            // Once a meeting: each channel that stops sends its own.
-            let mut last = told.lock().unwrap();
-            if last.as_deref() != Some(session.as_str()) {
-                *last = Some(session);
+            // Once each: every channel that stops sends its own.
+            if told.lock().unwrap().insert(key) {
                 notify(&app, notice);
             }
         })
@@ -990,6 +994,27 @@ fn foreground_is_window(_window: &tauri::Window) -> bool {
 
 /// Tray actions hit the same public REST API as any other client.
 /// Failures surface in the overlay itself (summon + toast event).
+/// Put the last dictation back on the clipboard, kept out of clipboard
+/// history as a dictation's text always is. Silent when it works, as a copy
+/// is.
+fn copy_last_dictation(app: tauri::AppHandle) {
+    let text = app
+        .state::<AppState>()
+        .last_dictation
+        .lock()
+        .unwrap()
+        .clone();
+    let Some(text) = text else {
+        notify(&app, "Nothing has been dictated since Auricle started.");
+        return;
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        if let dictate::Pasted::Lost(e) = dictate::paste_text(&text, None) {
+            notify(&app, format!("The last dictation could not be copied. {e}"));
+        }
+    });
+}
+
 fn tray_action(app: tauri::AppHandle, action: &'static str) {
     tauri::async_runtime::spawn(async move {
         let (http, base) = {
@@ -1105,6 +1130,7 @@ pub fn run() {
                 Some(_) => Ok(()),
                 None => Err(format!("\"{}\" is not a hotkey", cfg.hotkeys.dictate)),
             }),
+            last_dictation: Arc::default(),
         })
         .setup(move |app| {
             // Hotkey registration: a conflict (another app owns the
@@ -1173,6 +1199,7 @@ pub fn run() {
                 .text("dashboard", "Open dashboard")
                 .text("summon", "Summon copilot")
                 .text("dictation-setup", "Dictation setup")
+                .text("copy-dictation", "Copy last dictation")
                 .item(&hide_item)
                 .separator()
                 .text("check-updates", "Check for updates")
@@ -1192,6 +1219,7 @@ pub fn run() {
                         summon(app, false);
                         let _ = app.emit("dictation-setup", ());
                     }
+                    "copy-dictation" => copy_last_dictation(app.clone()),
                     "check-updates" => {
                         tauri::async_runtime::spawn(check_for_updates(app.clone(), true));
                     }
@@ -1215,6 +1243,7 @@ pub fn run() {
                 http: state.http.clone(),
                 base: state.base_url().to_string(),
                 esc: esc_sc,
+                last_text: state.last_dictation.clone(),
             };
             tauri::async_runtime::spawn(dictation::run(driver, dictation_rx, dictation_tx));
 

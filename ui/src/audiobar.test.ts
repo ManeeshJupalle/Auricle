@@ -58,6 +58,14 @@ describe('playPlan', () => {
 });
 
 describe('audio bar markup', () => {
+  it('loads only the sides that have a file', () => {
+    const html = renderToStaticMarkup(
+      createElement(AudioBar, { sessionId: 's1', tracks: { mic: false, loopback: true } }),
+    );
+    expect(html).not.toContain('/audio/mic');
+    expect(html).toContain('/audio/loopback');
+  });
+
   it('names its icon button and slider, and keeps a status region mounted', () => {
     const html = renderToStaticMarkup(createElement(AudioBar, { sessionId: 's1' }));
     expect(html).toContain('aria-label="Play"');

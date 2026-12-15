@@ -18,6 +18,7 @@
 //!
 //! Dictated text never reaches a log: nothing here prints an effect.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::future::AbortHandle;
@@ -513,7 +514,10 @@ fn pasted_pill(outcome: &Pasted, notes: &[String]) -> Pill {
             notes,
         )),
         Pasted::Lost(e) => Pill::Failed(with_notes(
-            &format!("The text could not be pasted or put on the clipboard. {e}"),
+            &format!(
+                "The text could not be pasted or put on the clipboard. {e} Copy it from the \
+                 tray: Copy last dictation."
+            ),
             notes,
         )),
     }
@@ -639,6 +643,9 @@ pub struct Driver {
     pub http: reqwest::Client,
     pub base: String,
     pub esc: Shortcut,
+    /// The last text dictated, kept in memory only, until the next: a paste
+    /// that failed, or text copied over since, would otherwise lose it.
+    pub last_text: Arc<Mutex<Option<String>>>,
 }
 
 /// Carry out the machine's effects for the life of the overlay. `feed` is
@@ -655,6 +662,7 @@ pub async fn run(
         http,
         base,
         esc,
+        last_text,
     } = driver;
     let mut machine = Dictation::new(mode);
     let mut watch: Option<AbortHandle> = None;
@@ -700,6 +708,7 @@ pub async fn run(
                 Effect::Stop(id) => send_end(&http, &base, &feed, run, false, id),
                 Effect::Cancel(id) => send_end(&http, &base, &feed, run, true, id),
                 Effect::Paste(text, target) => {
+                    *last_text.lock().unwrap() = Some(text.clone());
                     let feed = feed.clone();
                     tauri::async_runtime::spawn_blocking(move || {
                         let outcome = dictate::paste_text(&text, target);
@@ -1349,6 +1358,31 @@ mod tests {
             effects,
             vec![Effect::Pill(Pill::Done(
                 "Pasted. Some words may be missing.".to_string()
+            ))]
+        );
+    }
+
+    #[test]
+    fn text_that_could_not_be_pasted_says_where_to_get_it_back() {
+        let mut m = listening(DictationMode::Hold);
+        m.on(Input::Release);
+        m.on(Input::Ended {
+            run: m.run(),
+            result: Ok(Heard {
+                text: "words".to_string(),
+                notes: Vec::new(),
+            }),
+        });
+        let effects = m.on(Input::Pasted {
+            run: m.run(),
+            outcome: Pasted::Lost("Something else was copied.".to_string()),
+        });
+        assert_eq!(
+            effects,
+            vec![Effect::Pill(Pill::Failed(
+                "The text could not be pasted or put on the clipboard. Something else was \
+                 copied. Copy it from the tray: Copy last dictation."
+                    .to_string()
             ))]
         );
     }

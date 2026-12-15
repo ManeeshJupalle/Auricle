@@ -45,6 +45,8 @@ struct Probe {
     error_once: AtomicBool,
     /// Finals every session says it shed.
     shed_finals: AtomicU64,
+    /// The graphics card the provider says it transcribes on.
+    gpu: std::sync::OnceLock<String>,
     gate: Gate,
 }
 
@@ -85,6 +87,9 @@ struct FakeSession {
 impl SttProvider for FakeProvider {
     fn id(&self) -> &'static str {
         self.id
+    }
+    fn gpu(&self) -> Option<&str> {
+        self.probe.gpu.get().map(String::as_str)
     }
     fn kind(&self) -> SttKind {
         self.kind
@@ -299,6 +304,43 @@ fn files_containing(dir: &std::path::Path, needle: &[u8]) -> Vec<std::path::Path
         }
     }
     found
+}
+
+// ---------- the graphics card ----------
+
+/// A graphics driver fault ends the process with exit(1), which leaves this
+/// marker behind: the next engine takes it as its cue to use the processor.
+#[tokio::test]
+async fn transcription_on_a_graphics_card_is_marked_only_while_it_runs() {
+    let (engine, probe) = engine("gpu-mark");
+    probe.gpu.set("Fake GPU".to_string()).unwrap();
+    let marker = engine.data_root().join("gpu-in-use");
+
+    let id = engine.start_session(meeting()).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "Fake GPU");
+    stop_meeting(&engine, &id).await;
+    assert!(!marker.exists(), "a meeting that ended left its marker");
+
+    engine.start_dictation(dictation()).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "Fake GPU");
+    engine.stop_dictation(None).await.unwrap();
+    assert!(!marker.exists(), "a dictation that ended left its marker");
+}
+
+#[test]
+fn an_engine_that_died_on_the_graphics_card_comes_back_on_the_processor() {
+    let root = temp_root("gpu-died");
+    std::fs::write(root.join("gpu-in-use"), "Fake GPU").unwrap();
+    let engine = Engine::new(EngineOptions {
+        cfg: Config::default(),
+        data_root: root.clone(),
+        provider_override: None,
+    })
+    .unwrap();
+    let settings = engine.store().all_settings().unwrap();
+    assert_eq!(settings["use_gpu"], false);
+    assert_eq!(settings["gpu_turned_off"]["gpu"], "Fake GPU");
+    assert!(!root.join("gpu-in-use").exists());
 }
 
 // ---------- stop and its text ----------

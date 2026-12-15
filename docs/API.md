@@ -160,7 +160,17 @@ content-type: application/json
 {"active_session":"s19f30ff7ad5","error":"a session is already active"}
 ```
 
-Unknown providers/devices return `400` with the error message; other
+A device named in the body must open. A device from the settings may have
+gone stale, so when it won't open the system default for that side is
+recorded instead, and a side with no device at all is left out: a desktop
+with no mic still records system audio. Right after `session_started`, a
+side the default stands in for is reported as an `error` event, a warning,
+and a side left out as `device_lost`. `meta.devices` names what was
+recorded (`null` for a side left out, which then has no retained audio
+either). The start fails only when neither side opens.
+
+Unknown providers, a device named in the body that won't open, and a start
+with no device on either side return `400` with the error message; other
 failures return `500`. Once a shutdown has been requested, a start returns
 `503 {"error":"the daemon is shutting down"}`.
 
@@ -464,6 +474,8 @@ start; `mcp_enabled` applies at once, and `retention_days` at the next sweep:
 |---|---|---|
 | `default_provider` | string | `[stt].provider` |
 | `whisper_model` | string | `[stt.whisper-local].model` |
+| `use_gpu` | bool | `[stt.whisper-local].use_gpu` — local Whisper on a dedicated graphics card when there is one. The engine sets it to `false` itself when the engine before it died while transcribing on the card, as a graphics driver fault ends the process |
+| `gpu_turned_off` | object | none — set by the engine alongside `use_gpu: false` in that case: `{at, gpu}`, the unix time and the card's name. The dashboard clears it to `null` when the card is turned back on |
 | `stt_language` | string | `[stt].language` — `auto` or a tag like `en` or `pt-BR`; anything else is `400`. `base.en` and `small.en` ignore it, and a session that asks them for another language gets a warning as an `error` event |
 | `dictation_provider` | string | none — dictation's STT provider, `whisper-local` when unset; deliberately separate from `default_provider` |
 | `dictation_language` | string | `stt_language` — validated the same way |
@@ -824,7 +836,7 @@ Event types:
 | `answer_delta` | ask_id, text | one fragment of an ask's streamed answer (mirrors the ask's SSE response) |
 | `answer_done` | ask_id, usage | an ask completed; `usage` when the provider reported tokens |
 | `ask_error` | ask_id, message | an ask failed (upstream LLM error, screen capture failure) |
-| `device_lost` | session, channel, message | a capture device failed mid-session; sent within about a second, once per channel. The session keeps running on the other channel and the lost device is not reopened |
+| `device_lost` | session, channel, message | a capture device failed mid-session; sent within about a second, once per channel. The session keeps running on the other channel and the lost device is not reopened. Also sent as a session starts, for a side with no device at all (see POST /sessions) |
 | `transcription_stopped` | session, channels, message, at_ms, audio_kept | a meeting's transcription stopped by itself: a cloud key refused (Deepgram, or HTTP 401–404 from a Groq or OpenAI-compatible endpoint) or a provider that went away. Sent once per channel that stops; `channels` lists every channel stopped so far, `at_ms` is the session time of the first stop, and `message` is the provider's reason. With `audio_kept` the session goes on recording audio until it is stopped; without, it ends by itself once both channels have stopped. Also saved as `meta.transcription_stopped` (see [Crash recovery](#crash-recovery)) |
 | `error` | session, message | recoverable engine/provider errors; `session` is empty on a stream-lag notice |
 | `lag` | dropped_partials, dropped_answer_deltas | sent to a slow consumer after partials or answer fragments were dropped for it; both are running totals for the connection |

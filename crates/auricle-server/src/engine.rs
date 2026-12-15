@@ -21,6 +21,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::ask::AskHistory;
 use crate::events::WsEvent;
+use crate::gpu::GpuMark;
 use crate::lifecycle::{Lifecycle, LifecycleError, SessionControl};
 use crate::retention::{SweepClock, SECS_PER_DAY};
 use crate::ring::TranscriptRing;
@@ -153,8 +154,83 @@ pub enum StopError {
 
 /// Where a session's batches will come from once it is running.
 enum Feed {
-    Devices(CaptureConsumer, CaptureConsumer),
+    /// Mic and system audio; a side that could not be opened is None.
+    Devices(Option<CaptureConsumer>, Option<CaptureConsumer>),
     File(PathBuf, ChannelId),
+}
+
+/// One side of a meeting's capture, as it opened.
+enum Side<T> {
+    /// What was asked for.
+    Chosen(T),
+    /// The default device, as what was asked for failed to open.
+    Default(T, Error),
+    /// Nothing opened.
+    Missing(Error),
+}
+
+/// Open `selector`. One the start request `named` must open, as the caller
+/// asked for that device. One from the settings may have gone stale, a
+/// headset left in a bag, so the default stands in for it, and a side with no
+/// device at all is left out rather than costing the meeting.
+fn open_side<T>(selector: &str, named: bool, open: impl Fn(&str) -> Result<T>) -> Result<Side<T>> {
+    match open(selector) {
+        Ok(t) => Ok(Side::Chosen(t)),
+        Err(e) if named => Err(e),
+        Err(e) if selector == "default" => Ok(Side::Missing(e)),
+        Err(e) => Ok(match open("default") {
+            Ok(t) => Side::Default(t, e),
+            Err(e) => Side::Missing(e),
+        }),
+    }
+}
+
+/// The stream of one side, if it has one, noting in `notes` what the user
+/// should hear about it, to send once the session has started: a warning for
+/// a side the default stands in for, and for a side left out `device_lost`,
+/// as for a device lost mid-meeting.
+fn take_side<T>(
+    side: Side<T>,
+    channel: ChannelId,
+    selector: &str,
+    session: &str,
+    notes: &mut Vec<WsEvent>,
+) -> Option<T> {
+    match side {
+        Side::Chosen(t) => Some(t),
+        Side::Default(t, e) => {
+            let why = match e {
+                Error::DeviceNotFound { .. } => "isn't connected".to_string(),
+                e => format!("didn't open ({e})"),
+            };
+            let instead = match channel {
+                ChannelId::Mic => "the default microphone is recorded instead",
+                ChannelId::Loopback => "the default output is recorded instead",
+            };
+            notes.push(WsEvent::Error {
+                session: session.to_string(),
+                message: format!("\"{selector}\" {why}, so {instead}"),
+            });
+            Some(t)
+        }
+        Side::Missing(e) => {
+            // The dashboard puts "System audio:" before a loopback message.
+            let message = match channel {
+                ChannelId::Mic => {
+                    format!("no microphone could be opened ({e}), so only system audio is recorded")
+                }
+                ChannelId::Loopback => {
+                    format!("it could not be captured ({e}), so only the microphone is recorded")
+                }
+            };
+            notes.push(WsEvent::DeviceLost {
+                session: session.to_string(),
+                channel: channel.to_string(),
+                message,
+            });
+            None
+        }
+    }
 }
 
 /// A session past everything that can fail: its row exists and its capture is
@@ -167,6 +243,9 @@ struct OpenCapture {
     loop_pipeline: ChannelPipeline<SileroDetector>,
     mic_wav: Option<RetainedAudio>,
     loop_wav: Option<RetainedAudio>,
+    /// What to say of a side recorded from another device than asked, or
+    /// not at all.
+    device_notes: Vec<WsEvent>,
 }
 
 /// The longest a dictation runs before it stops itself, so that a stuck key
@@ -195,6 +274,8 @@ struct PreparedDictation {
     started: DictationStarted,
     session: Box<dyn SttSession>,
     mic_sel: String,
+    /// Held for as long as the dictation runs, on a graphics card.
+    gpu: Option<GpuMark>,
 }
 
 /// How the slow part of a dictation's start came out.
@@ -303,10 +384,14 @@ struct DictationSlot {
     engine: Arc<Engine>,
     id: String,
     control: SessionControl,
+    /// Set once the dictation transcribes on a graphics card.
+    gpu: Option<GpuMark>,
 }
 
 impl Drop for DictationSlot {
     fn drop(&mut self) {
+        // Before the slot frees: the next start may set a marker of its own.
+        self.gpu = None;
         // The mic goes before the slot does. After a panic this is the only
         // thing that closes it: the lifecycle keeps these controls until the
         // next start replaces them.
@@ -395,6 +480,7 @@ impl Engine {
         // declare a still-open session dead (read-only openers like
         // `auricle export` must not).
         store.recover_interrupted()?;
+        crate::gpu::recover(&opts.data_root, &store)?;
         store.scrub_once();
         let (important_tx, _) = broadcast::channel(IMPORTANT_CAPACITY);
         let (partial_tx, _) = broadcast::channel(PARTIAL_CAPACITY);
@@ -695,6 +781,9 @@ impl Engine {
         if let Some(model) = setting_str("whisper_model") {
             provider_cfg.stt.whisper_local.model = model;
         }
+        if let Some(use_gpu) = settings.get("use_gpu").and_then(|v| v.as_bool()) {
+            provider_cfg.stt.whisper_local.use_gpu = use_gpu;
+        }
         // Checked here, ahead of any model load: a setting skips the config
         // file's validation, and this value ends up in a provider's URL.
         let language = setting_str("stt_language").unwrap_or_else(|| self.cfg.stt.language.clone());
@@ -708,6 +797,10 @@ impl Engine {
             provider = self.provider_for(&provider_id, &provider_cfg, session_id) => provider?,
             () = raised(&control.stop) => return Err(StartError::Stopped),
         };
+        // Until the supervisor ends, or the start fails.
+        let gpu = provider
+            .gpu()
+            .and_then(|gpu| GpuMark::set(&self.data_root, gpu));
 
         let session_cfg = SessionCfg {
             session_id: session_id.to_string(),
@@ -763,6 +856,7 @@ impl Engine {
             loop_pipeline,
             mic_wav,
             loop_wav,
+            device_notes,
         } = match opened {
             Ok(opened) => opened,
             Err(e) => {
@@ -782,32 +876,38 @@ impl Engine {
         let mut audio_kept = false;
         match feed {
             Feed::Devices(mc, lc) => {
-                audio_kept = mic_wav.is_some() && loop_wav.is_some();
-                for c in [&mc, &lc] {
+                audio_kept = mic_wav.is_some() || loop_wav.is_some();
+                for c in [&mc, &lc].into_iter().flatten() {
                     capture_drops.push((c.channel, c.dropped.clone(), c.native_rate_hz));
                 }
                 let vu = VuSink {
                     session: session_id.to_string(),
                     tx: self.partial_tx.clone(),
                 };
-                drain_joins.push(spawn_drain(
-                    mc,
-                    stop.clone(),
-                    move || session_clock.elapsed().as_millis() as u64,
-                    mic_batch_tx,
-                    mic_wav,
-                    vu.clone(),
-                    self.important_tx.clone(),
-                ));
-                drain_joins.push(spawn_drain(
-                    lc,
-                    stop.clone(),
-                    move || session_clock.elapsed().as_millis() as u64,
-                    loop_batch_tx,
-                    loop_wav,
-                    vu,
-                    self.important_tx.clone(),
-                ));
+                // A side that didn't open drops its sender here: its driver
+                // sees a closed stream and finishes at once.
+                if let Some(mc) = mc {
+                    drain_joins.push(spawn_drain(
+                        mc,
+                        stop.clone(),
+                        move || session_clock.elapsed().as_millis() as u64,
+                        mic_batch_tx,
+                        mic_wav,
+                        vu.clone(),
+                        self.important_tx.clone(),
+                    ));
+                }
+                if let Some(lc) = lc {
+                    drain_joins.push(spawn_drain(
+                        lc,
+                        stop.clone(),
+                        move || session_clock.elapsed().as_millis() as u64,
+                        loop_batch_tx,
+                        loop_wav,
+                        vu,
+                        self.important_tx.clone(),
+                    ));
+                }
             }
             Feed::File(path, channel) => {
                 let (tx, _other_tx) = match channel {
@@ -834,6 +934,9 @@ impl Engine {
                 session: session_id.to_string(),
                 message,
             });
+        }
+        for event in device_notes {
+            let _ = self.important_tx.send(event);
         }
 
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
@@ -889,6 +992,8 @@ impl Engine {
                 id: session.clone(),
                 disarmed: false,
             };
+            // After the guard, so that a panic drops it first.
+            let gpu = gpu;
             let drive_tasks = async {
                 let mic_shed = mic_driver.await.unwrap_or_default();
                 let loop_shed = loop_driver.await.unwrap_or_default();
@@ -938,6 +1043,8 @@ impl Engine {
             // Counted before the slot frees, so whoever sees this session
             // stopped also sees that its title is still to come.
             engine.titles_pending.fetch_add(1, Ordering::SeqCst);
+            // Before the slot frees: the next start may set a marker of its own.
+            drop(gpu);
             guard.disarmed = true;
             engine.lifecycle.lock().unwrap().finish_stop(&session);
             // Post-stop: name the session from its transcript (async; the
@@ -964,7 +1071,8 @@ impl Engine {
         provider_cfg: &Config,
         events_id: &str,
     ) -> std::result::Result<Arc<dyn SttProvider>, StartError> {
-        let cache_key = format!("{provider_id}|{}", provider_cfg.stt.whisper_local.model);
+        let whisper = &provider_cfg.stt.whisper_local;
+        let cache_key = format!("{provider_id}|{}|gpu={}", whisper.model, whisper.use_gpu);
         let cached = self.providers.get(&cache_key);
         let provider: Arc<dyn SttProvider> = match (&self.provider_override, cached) {
             (Some(p), _) => p.clone(),
@@ -1078,36 +1186,61 @@ impl Engine {
         }
 
         let session_clock = Instant::now();
+        let mut device_notes = Vec::new();
         let (feed, streams) = match params.audio.clone().unwrap_or(AudioSource::Devices) {
             AudioSource::Devices => {
-                let (mh, mc) = start_mic(mic_sel).map_err(map_device_err)?;
-                let (lh, lc) = start_loopback(loop_sel).map_err(map_device_err)?;
+                // Either side alone is still worth recording: a desktop with
+                // no mic can still keep the other side of a call.
+                let named = (
+                    params.mic_device.is_some(),
+                    params.loopback_device.is_some(),
+                );
+                let mic = open_side(mic_sel, named.0, start_mic).map_err(map_device_err)?;
+                let lp = open_side(loop_sel, named.1, start_loopback).map_err(map_device_err)?;
+                let (mic, lp) = match (mic, lp) {
+                    (Side::Missing(e), Side::Missing(_)) => return Err(map_device_err(e)),
+                    sides => sides,
+                };
+                let notes = &mut device_notes;
+                let mic = take_side(mic, ChannelId::Mic, mic_sel, session_id, notes);
+                let lp = take_side(lp, ChannelId::Loopback, loop_sel, session_id, notes);
                 meta["devices"] = serde_json::json!({
-                    "mic": mh.device_name,
-                    "loopback": lh.device_name,
+                    "mic": mic.as_ref().map(|(h, _)| h.device_name.clone()),
+                    "loopback": lp.as_ref().map(|(h, _)| h.device_name.clone()),
                 });
-                (Feed::Devices(mc, lc), vec![mh, lh])
+                let (mh, mc) = mic.unzip();
+                let (lh, lc) = lp.unzip();
+                (Feed::Devices(mc, lc), mh.into_iter().chain(lh).collect())
             }
             AudioSource::WavFile { path, channel } => (Feed::File(path, channel), Vec::new()),
         };
+        let (has_mic, has_loop) = match &feed {
+            Feed::Devices(mc, lc) => (mc.is_some(), lc.is_some()),
+            Feed::File(..) => (true, true),
+        };
 
         // Raw-audio retention (privacy default: off). After the devices, so
-        // the commonest failure leaves no empty files behind.
+        // the commonest failure leaves no empty files behind, and only for
+        // the sides that opened.
         let mut mic_wav = None;
         let mut loop_wav = None;
         if retain_raw_audio {
             let dir = self.data_root.join("sessions").join(session_id);
             std::fs::create_dir_all(&dir).map_err(|e| StartError::Internal(Error::Io(e)))?;
-            let mic_path = dir.join("mic_16k.wav");
-            let loop_path = dir.join("loopback_16k.wav");
-            mic_wav =
-                Some(RetainedAudio::open(&mic_path, &pipe_cfg).map_err(StartError::Internal)?);
-            loop_wav =
-                Some(RetainedAudio::open(&loop_path, &pipe_cfg).map_err(StartError::Internal)?);
-            meta["audio"] = serde_json::json!({
-                "mic": mic_path.to_string_lossy(),
-                "loopback": loop_path.to_string_lossy(),
-            });
+            let mut paths = serde_json::Map::new();
+            if has_mic {
+                let mic_path = dir.join("mic_16k.wav");
+                mic_wav =
+                    Some(RetainedAudio::open(&mic_path, &pipe_cfg).map_err(StartError::Internal)?);
+                paths.insert("mic".into(), mic_path.to_string_lossy().into());
+            }
+            if has_loop {
+                let loop_path = dir.join("loopback_16k.wav");
+                loop_wav =
+                    Some(RetainedAudio::open(&loop_path, &pipe_cfg).map_err(StartError::Internal)?);
+                paths.insert("loopback".into(), loop_path.to_string_lossy().into());
+            }
+            meta["audio"] = serde_json::Value::Object(paths);
         }
 
         // Egress ledger, once the devices have opened: the commonest failed
@@ -1139,6 +1272,7 @@ impl Engine {
             loop_pipeline,
             mic_wav,
             loop_wav,
+            device_notes,
         })
     }
 
@@ -1203,6 +1337,7 @@ impl Engine {
                 engine: engine.clone(),
                 id,
                 control: control.clone(),
+                gpu: None,
             };
             let outcome = engine
                 .run_dictation(slot, params, control, end_rx, started_tx)
@@ -1226,7 +1361,7 @@ impl Engine {
     /// that went away gets a cancel: no audio is taken, and none is sent.
     async fn run_dictation(
         self: &Arc<Self>,
-        slot: DictationSlot,
+        mut slot: DictationSlot,
         params: DictationParams,
         control: SessionControl,
         mut end: oneshot::Receiver<End>,
@@ -1273,7 +1408,9 @@ impl Engine {
             started: info,
             session,
             mic_sel,
+            gpu,
         } = prepared;
+        slot.gpu = gpu;
         // The caller can leave in the same poll that opened the session, and
         // the select then picks the session.
         if started.is_closed() {
@@ -1422,10 +1559,16 @@ impl Engine {
         if let Some(model) = setting_str("whisper_model") {
             provider_cfg.stt.whisper_local.model = model;
         }
+        if let Some(use_gpu) = settings.get("use_gpu").and_then(|v| v.as_bool()) {
+            provider_cfg.stt.whisper_local.use_gpu = use_gpu;
+        }
         let mic_sel =
             setting_str("mic_device").unwrap_or_else(|| self.cfg.audio.mic_device.clone());
 
         let provider = self.provider_for(&provider_id, &provider_cfg, id).await?;
+        let gpu = provider
+            .gpu()
+            .and_then(|gpu| GpuMark::set(&self.data_root, gpu));
         let session = provider
             .start_session(&SessionCfg {
                 session_id: id.to_string(),
@@ -1465,6 +1608,7 @@ impl Engine {
             started,
             session,
             mic_sel,
+            gpu,
         })
     }
 
@@ -2843,6 +2987,78 @@ mod tests {
         let samples = samples_in(&path);
         let audio_at = samples.iter().position(|s| *s != 0).unwrap();
         assert!(audio_at > 590_000 * SAMPLES_PER_MS, "at sample {audio_at}");
+    }
+
+    #[test]
+    fn a_missing_device_falls_back_to_the_default_and_says_so() {
+        let tried = std::cell::RefCell::new(Vec::new());
+        let open = |sel: &str| {
+            tried.borrow_mut().push(sel.to_string());
+            match sel {
+                "default" => Ok(sel.to_string()),
+                _ => Err(Error::DeviceNotFound {
+                    name: sel.to_string(),
+                    available: vec!["Speakers".to_string()],
+                }),
+            }
+        };
+        let mut notes = Vec::new();
+        let side = open_side("Headset", false, open).unwrap();
+        let side = take_side(side, ChannelId::Mic, "Headset", "s1", &mut notes);
+        assert_eq!(side.as_deref(), Some("default"));
+        assert_eq!(*tried.borrow(), ["Headset", "default"]);
+        // A warning, not device_lost: the side is still recorded.
+        assert_eq!(
+            serde_json::to_value(&notes).unwrap(),
+            serde_json::json!([{
+                "type": "error",
+                "session": "s1",
+                "message": "\"Headset\" isn't connected, so the default microphone is recorded instead",
+            }])
+        );
+    }
+
+    #[test]
+    fn a_side_with_no_device_at_all_is_left_out_and_said() {
+        let open = |_: &str| -> Result<()> { Err(Error::NoDefaultDevice("input")) };
+        let mut notes = Vec::new();
+        let side = open_side("default", false, open).unwrap();
+        let side = take_side(side, ChannelId::Mic, "default", "s1", &mut notes);
+        assert!(side.is_none());
+        let note = serde_json::to_value(&notes).unwrap();
+        assert_eq!(note[0]["type"], "device_lost");
+        assert_eq!(note[0]["channel"], "mic");
+        let message = note[0]["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("no microphone could be opened (no default input"),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("so only system audio is recorded"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn the_device_asked_for_needs_no_note() {
+        let mut notes = Vec::new();
+        let open = |sel: &str| Ok(sel.to_string());
+        let side = open_side("Echo", false, open).unwrap();
+        let side = take_side(side, ChannelId::Loopback, "Echo", "s1", &mut notes);
+        assert_eq!(side.as_deref(), Some("Echo"));
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    #[test]
+    fn a_device_the_request_names_must_open() {
+        let tried = std::cell::RefCell::new(Vec::new());
+        let open = |sel: &str| -> Result<()> {
+            tried.borrow_mut().push(sel.to_string());
+            Err(Error::NoDefaultDevice("input"))
+        };
+        assert!(open_side("Headset", true, open).is_err());
+        // Without so much as a look at the default.
+        assert_eq!(*tried.borrow(), ["Headset"]);
     }
 
     /// Waits for a drain thread that should end by itself.

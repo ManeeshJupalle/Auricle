@@ -54,13 +54,18 @@ export const AudioBar = forwardRef<
   AudioBarHandle,
   {
     sessionId: string;
+    /** The sides that have a file. One that couldn't be opened has none. */
+    tracks?: { mic: boolean; loopback: boolean };
     /** Where playback is, for anything that shows it besides this bar. */
     onTime?: (ms: number) => void;
     /** Whether the transcript is keeping up with playback. */
     following?: boolean;
     onFollow?: () => void;
   }
->(function AudioBar({ sessionId, onTime, following = true, onFollow }, ref) {
+>(function AudioBar(
+  { sessionId, tracks = { mic: true, loopback: true }, onTime, following = true, onFollow },
+  ref,
+) {
   const mic = useRef<HTMLAudioElement>(null);
   const loop = useRef<HTMLAudioElement>(null);
   const [playing, setPlaying] = useState(false);
@@ -135,22 +140,26 @@ export const AudioBar = forwardRef<
 
   return (
     <div className="audio-bar">
-      <audio
-        ref={mic}
-        src={api.audioUrl(sessionId, 'mic')}
-        preload="metadata"
-        onLoadedMetadata={refreshDuration}
-        onTimeUpdate={onTimeUpdate}
-        onEnded={onEnded}
-      />
-      <audio
-        ref={loop}
-        src={api.audioUrl(sessionId, 'loopback')}
-        preload="metadata"
-        onLoadedMetadata={refreshDuration}
-        onTimeUpdate={onTimeUpdate}
-        onEnded={onEnded}
-      />
+      {tracks.mic && (
+        <audio
+          ref={mic}
+          src={api.audioUrl(sessionId, 'mic')}
+          preload="metadata"
+          onLoadedMetadata={refreshDuration}
+          onTimeUpdate={onTimeUpdate}
+          onEnded={onEnded}
+        />
+      )}
+      {tracks.loopback && (
+        <audio
+          ref={loop}
+          src={api.audioUrl(sessionId, 'loopback')}
+          preload="metadata"
+          onLoadedMetadata={refreshDuration}
+          onTimeUpdate={onTimeUpdate}
+          onEnded={onEnded}
+        />
+      )}
       <button
         className="audio-play"
         onClick={toggle}

@@ -7,6 +7,7 @@ import {
   agoWord,
   daysAgo,
   downloadLine,
+  gpuTurnedOffNote,
   providerName,
   providerPlace,
   ollamaPlace,
@@ -15,6 +16,20 @@ import {
   transcriptionStoppedLine,
   withoutRepeatedTitle,
 } from './words';
+
+describe('gpuTurnedOffNote', () => {
+  it('names the card and how to try it again', () => {
+    const note = gpuTurnedOffNote({ at: 1_765_000_000, gpu: 'Radeon RX 7600' });
+    expect(note).toMatch(/^Turned off on .+: Auricle stopped while transcribing on Radeon RX 7600,/);
+    expect(note).toMatch(/Turn it back on to try the card again\.$/);
+  });
+
+  it('says nothing when the engine did not turn it off', () => {
+    expect(gpuTurnedOffNote(undefined)).toBeNull();
+    expect(gpuTurnedOffNote(null)).toBeNull();
+    expect(gpuTurnedOffNote({ gpu: 'Radeon RX 7600' })).toBeNull();
+  });
+});
 
 describe('transcriptionStoppedLine', () => {
   const refused = {

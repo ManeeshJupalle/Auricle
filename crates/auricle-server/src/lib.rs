@@ -14,6 +14,7 @@ mod egress;
 mod engine;
 mod events;
 mod export;
+mod gpu;
 mod lifecycle;
 mod mcp;
 mod polish;

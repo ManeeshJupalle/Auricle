@@ -10,6 +10,25 @@
   provider's reason, and the meeting in the dashboard keeps saying what
   happened and when. With **Keep audio recordings** on, the audio goes on
   recording until you stop: it used to stop with the transcription.
+- **A missing device no longer refuses the recording.** A headset picked in
+  setup and left in a bag refused every recording until the setting was
+  changed, and a desktop with no mic couldn't record a call at all. Now a
+  device that won't open is replaced by the system default, and a side with
+  no device at all is left out, with a warning either way; only when neither
+  side opens is the recording refused. The app now also says when a device is
+  lost mid-meeting, which only the dashboard did.
+- **A graphics driver fault no longer takes down meeting after meeting.**
+  When the graphics card faulted while transcribing, the engine ended, and the
+  app restarted it onto the same card, up to five times; the only way out was
+  editing `use_gpu = false` into `auricle.toml`. Now the engine that comes
+  back after such a crash transcribes on the processor, Settings has a **Use
+  the graphics card** switch that says when and why it was turned off, and the
+  crash is in the diagnostics.
+- **Dictated text that couldn't be pasted can be copied again.** When
+  another program held the clipboard, or something was copied before the
+  paste was read, up to five minutes of speech was gone with no copy
+  anywhere. The tray now has **Copy last dictation**, which keeps the last
+  text in memory, never on disk, until the next dictation.
 - **A crash notice says the recording ended.** "The engine stopped
   unexpectedly" now adds that it ended your recording, when one was running.
 

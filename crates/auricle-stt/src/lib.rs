@@ -81,6 +81,10 @@ pub trait SttProvider: Send + Sync {
     fn id(&self) -> &'static str; // "whisper-local", "deepgram", ...
     fn kind(&self) -> SttKind;
     async fn start_session(&self, cfg: &SessionCfg) -> Result<Box<dyn SttSession>>;
+    /// The graphics card this provider transcribes on, if it uses one.
+    fn gpu(&self) -> Option<&str> {
+        None
+    }
 }
 
 #[async_trait]
