@@ -66,7 +66,20 @@ reputation. The options:
 - **An OV or EV certificate:** EV has not given instant SmartScreen trust
   since 2024, so it isn't worth its extra cost and hardware token.
 
-Once one is set up:
+SignPath doesn't work through a sign command. It takes the MSI as a GitHub
+Actions artifact and hands back a signed one, so the release job has to be
+split in this order:
+
+1. Build the MSI without publishing it, and upload it as an artifact.
+2. Have SignPath sign `auricle.exe` and `auricle-overlay.exe` inside the MSI,
+   then the MSI. It requires a product name and version on both, which they
+   carry.
+3. Make the updater signature from the **signed** MSI. It covers the file's
+   exact bytes, so one made before signing would fail on every install that
+   tries to update.
+4. Write `latest.json` and open the draft release.
+
+For a certificate with a signing tool of its own:
 
 1. Add `bundle.windows.signCommand` in `tauri.conf.json` (or wire
    `TAURI_WINDOWS_SIGN_COMMAND`) to call its signing tool against the built
@@ -117,6 +130,22 @@ To re-run a release by hand, start the workflow from the tag (Actions → Releas
 → Run workflow → "Use workflow from" → **Tags**). From a branch it fails. Do it
 before the draft is published: the workflow won't upload into a published
 release: it fails or opens a separate draft.
+
+## winget
+
+Once `ManeeshJupalle.AuricleCopilot` is in
+[microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs), each release
+needs a pull request there. After publishing the release:
+
+```
+winget install Microsoft.WingetCreate
+wingetcreate update ManeeshJupalle.AuricleCopilot --version x.y.z --urls <MSI url> --release-notes-url <release page url> --submit
+```
+
+It downloads the MSI, fills in the new hash and product code, and opens the
+pull request from your GitHub account. This is done by hand on purpose:
+automating it needs a token that can write to all your public repositories,
+stored as a secret here.
 
 ## The release gate
 

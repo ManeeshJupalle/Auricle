@@ -31,6 +31,9 @@
   text in memory, never on disk, until the next dictation.
 - **A crash notice says the recording ended.** "The engine stopped
   unexpectedly" now adds that it ended your recording, when one was running.
+- **Windows can name the engine.** `auricle.exe` carried no version details.
+  Its Properties now show "Auricle engine", the product and the version, as
+  the app's already did.
 
 ## 0.5.6 — 2026-12-11
 

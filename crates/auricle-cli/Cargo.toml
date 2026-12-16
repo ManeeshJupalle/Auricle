@@ -33,3 +33,6 @@ windows = { version = "0.101", features = ["Win32_System_Console", "Win32_Founda
 
 [dev-dependencies]
 auricle-llm = { workspace = true }
+
+[build-dependencies]
+winresource = "0.1.34"

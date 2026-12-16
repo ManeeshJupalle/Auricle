@@ -588,6 +588,27 @@ A Deepgram final after a pause can take longer than this median: see
 - **The installer isn't code-signed yet**, so the first install meets a
   SmartScreen prompt (see [Get started](#get-started)).
 
+## Code signing policy
+
+Releases aren't code-signed yet. The plan is SignPath Foundation, which signs
+open-source projects for free. If it accepts Auricle, this is the policy from
+the first signed release on:
+
+- Free code signing provided by [SignPath.io](https://about.signpath.io),
+  certificate by [SignPath Foundation](https://signpath.org).
+- **What is signed:** the installer, `auricle-overlay.exe` and `auricle.exe`,
+  built from a version tag of this repository by the
+  [release workflow](.github/workflows/release.yml) on GitHub's runners. The
+  Microsoft and Vulkan runtime files in the installer keep their own
+  publishers' signatures.
+- **Who signs:** [Maneesh Jupalle](https://github.com/ManeeshJupalle) is the
+  committer, reviewer and approver. Anyone else's change is a pull request,
+  reviewed before it is merged, and each release is approved for signing by
+  hand.
+- **Privacy:** what the app connects to on its own is in the [FAQ](#faq), and
+  what it keeps and sends is under
+  [Privacy and transparency](#privacy-and-transparency).
+
 ## FAQ
 
 **Is it really free?** Yes. Auricle is MIT-licensed, with no account and no
