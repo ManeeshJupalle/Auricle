@@ -42,6 +42,20 @@
   Windows**, off by default: the app then starts in the tray when you sign in
   and opens no window. **Dictation setup** says which way it is set, the tick
   follows Task Manager's Startup switch, and uninstalling removes the entry.
+- **Local Whisper no longer stalls on a hard piece of speech.** When the
+  decoder went wrong on a short or cut-off piece, it repeated itself until it
+  ran out of room and then tried again, up to five times, and every line
+  behind it waited. On a graphics card, where every piece gets transcribed,
+  that was a line up to 4 s late with `base.en` and 6 s late with
+  `small.en` in a minute of real speech. A piece can now run only as long as
+  its speech could need, and a line still being spoken gets one try. The
+  worst line in that minute is now 0.35 s late while it is being spoken and
+  1.1 s once finished with `base.en`, and 0.7 s and 1.4 s with `small.en`.
+  The finished text is word for word the same.
+- **`small.en` and `small` keep up on a graphics card.** With the stalls
+  gone, the first words of a line arrive in about 0.25 s on a GTX 1660 Ti.
+  Settings now says these models need a graphics card for live speech, where
+  it called them too slow.
 - **Windows can name the engine.** `auricle.exe` carried no version details.
   Its Properties now show "Auricle engine", the product and the version, as
   the app's already did.

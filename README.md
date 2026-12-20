@@ -519,6 +519,7 @@ are in [benches/RESULTS.md](benches/RESULTS.md) and the phase reports.
 | capture → partial / final, groq-whisper batch (p50) | 0.25 s / 0.27 s (p95 5.8 s) |
 | capture → partial / final, whisper-local base.en CPU (p50) | 1.9 s / 2.6 s |
 | capture → partial / final, whisper-local base.en GTX 1660 Ti GPU (p50) | **0.18 s / 0.14 s** |
+| capture → partial / final, whisper-local small.en GTX 1660 Ti GPU (p50) | 0.22 s / 0.23 s |
 | hotkey → screen text ready (warm, 1080p) | 0.18–0.30 s |
 | hotkey → overlay visible | **0.09–0.12 s** |
 | ask → first answer token, Groq qwen3.8-27b (no meeting context) | **0.2 s** |
@@ -546,7 +547,8 @@ A Deepgram final after a pause can take longer than this median: see
   2019-class laptop CPUs; `base.en` or a cloud provider are the realistic
   choices there. Local Whisper runs on a dedicated graphics card by itself
   when the PC has one with a Vulkan driver (NVIDIA, AMD, or Intel Arc), and
-  that is over ten times faster. Integrated graphics aren't used: they share
+  that is over ten times faster: on a GTX 1660 Ti, `small.en` keeps up with
+  live speech too. Integrated graphics aren't used: they share
   the CPU's memory, and none has been measured against the CPU yet. To keep
   it on the CPU, turn off **Use the graphics card** in Settings, or set
   `use_gpu = false` under `[stt.whisper-local]` in `auricle.toml`. A
@@ -628,7 +630,7 @@ conversations vary by place.
 **Do I need a GPU?** No. Local Whisper runs on the CPU, and `base.en` keeps up
 on a 2019 laptop; `small.en` doesn't (see Limitations). With a dedicated
 graphics card that has a Vulkan driver (NVIDIA, AMD, or Intel Arc), it runs
-there by itself, over ten times faster.
+there by itself, over ten times faster, which is fast enough for `small.en`.
 
 **Does it work offline?** Yes, with `whisper-local` and a local Ollama model,
 once the Whisper model has downloaded.

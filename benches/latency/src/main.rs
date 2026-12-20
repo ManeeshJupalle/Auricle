@@ -10,7 +10,11 @@
 //! capture. WASAPI adds ~10 ms callback granularity on top (Phase 1).
 //!
 //! Usage: latency-bench --stt <whisper-local|deepgram|groq-whisper> \
-//!            [--model base.en] [--wav path] [--repeat 2]
+//!            [--model base.en] [--wav path] [--repeat 2] [--cpu]
+//!
+//! `--cpu` keeps a GPU build's whisper-local on the processor. Every event
+//! is printed with its latency as it arrives, a final with its text, so a
+//! late line can be placed in its run and two models' text compared.
 
 use std::time::{Duration, Instant};
 
@@ -26,11 +30,37 @@ fn percentile(sorted: &[u64], p: f64) -> u64 {
     sorted[idx]
 }
 
+/// The latency of every event so far, by kind.
+#[derive(Default)]
+struct Latencies {
+    partials: Vec<u64>,
+    finals: Vec<u64>,
+}
+
+impl Latencies {
+    fn record(&mut self, event: SttEvent, now_ms: u64) {
+        match event {
+            SttEvent::Partial(seg) => {
+                let late = now_ms.saturating_sub(seg.t_end_ms);
+                eprintln!("  partial {late:>6} ms");
+                self.partials.push(late);
+            }
+            SttEvent::Final(seg) => {
+                let late = now_ms.saturating_sub(seg.t_end_ms);
+                eprintln!("  final   {late:>6} ms: {}", seg.text);
+                self.finals.push(late);
+            }
+            SttEvent::Error(e) => eprintln!("  stt notice: {e}"),
+        }
+    }
+}
+
 struct Args {
     stt: String,
     model: Option<String>,
     wav: String,
     repeat: usize,
+    cpu: bool,
 }
 
 fn parse_args() -> Args {
@@ -39,9 +69,14 @@ fn parse_args() -> Args {
         model: None,
         wav: "fixtures/tts_loopback_16k.wav".to_string(),
         repeat: 2,
+        cpu: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
+        if flag == "--cpu" {
+            args.cpu = true;
+            continue;
+        }
         let mut val = || it.next().expect("flag value");
         match flag.as_str() {
             "--stt" => args.stt = val(),
@@ -61,6 +96,9 @@ async fn main() {
     if let Some(m) = &args.model {
         cfg.stt.whisper_local.model = m.clone();
     }
+    if args.cpu {
+        cfg.stt.whisper_local.use_gpu = false;
+    }
 
     let mut reader = hound::WavReader::open(&args.wav).expect("fixture wav");
     assert_eq!(reader.spec().sample_rate, 16_000, "need 16 kHz fixture");
@@ -77,13 +115,16 @@ async fn main() {
         .map(|b| std::path::PathBuf::from(b).join("auricle").join("models"))
         .expect("LOCALAPPDATA");
     eprintln!("preparing provider {} ...", args.stt);
+    let preparing = Instant::now();
     let provider = create_provider(&args.stt, &cfg, &models_dir)
         .await
         .expect("provider");
+    eprintln!(
+        "provider ready in {:.1}s",
+        preparing.elapsed().as_secs_f64()
+    );
 
-    let mut partial_lat: Vec<u64> = Vec::new();
-    let mut final_lat: Vec<u64> = Vec::new();
-    let mut finals_count = 0usize;
+    let mut seen = Latencies::default();
 
     for run in 0..args.repeat {
         eprintln!(
@@ -141,17 +182,7 @@ async fn main() {
             if let Ok(Some(ev)) =
                 tokio::time::timeout(Duration::from_millis(5), session.next_event()).await
             {
-                let now = start.elapsed().as_millis() as u64;
-                match ev {
-                    SttEvent::Partial(seg) => {
-                        partial_lat.push(now.saturating_sub(seg.t_end_ms));
-                    }
-                    SttEvent::Final(seg) => {
-                        finals_count += 1;
-                        final_lat.push(now.saturating_sub(seg.t_end_ms));
-                    }
-                    SttEvent::Error(e) => eprintln!("  stt notice: {e}"),
-                }
+                seen.record(ev, start.elapsed().as_millis() as u64);
             }
         }
 
@@ -164,17 +195,7 @@ async fn main() {
         while quiet.elapsed() < Duration::from_secs(4) {
             match tokio::time::timeout(Duration::from_millis(100), session.next_event()).await {
                 Ok(Some(ev)) => {
-                    let now = start.elapsed().as_millis() as u64;
-                    match ev {
-                        SttEvent::Partial(seg) => {
-                            partial_lat.push(now.saturating_sub(seg.t_end_ms));
-                        }
-                        SttEvent::Final(seg) => {
-                            finals_count += 1;
-                            final_lat.push(now.saturating_sub(seg.t_end_ms));
-                        }
-                        SttEvent::Error(e) => eprintln!("  stt notice: {e}"),
-                    }
+                    seen.record(ev, start.elapsed().as_millis() as u64);
                     quiet = Instant::now();
                 }
                 Ok(None) => break,
@@ -184,17 +205,14 @@ async fn main() {
         session.finish().await.expect("finish");
         let now = start.elapsed().as_millis() as u64;
         while let Some(ev) = session.next_event().await {
-            match ev {
-                SttEvent::Partial(seg) => partial_lat.push(now.saturating_sub(seg.t_end_ms)),
-                SttEvent::Final(seg) => {
-                    finals_count += 1;
-                    final_lat.push(now.saturating_sub(seg.t_end_ms));
-                }
-                SttEvent::Error(e) => eprintln!("  stt notice: {e}"),
-            }
+            seen.record(ev, now);
         }
     }
 
+    let Latencies {
+        partials: mut partial_lat,
+        finals: mut final_lat,
+    } = seen;
     partial_lat.sort_unstable();
     final_lat.sort_unstable();
     println!(
@@ -213,6 +231,6 @@ async fn main() {
         percentile(&final_lat, 0.5),
         percentile(&final_lat, 0.95),
         partial_lat.len(),
-        finals_count,
+        final_lat.len(),
     );
 }

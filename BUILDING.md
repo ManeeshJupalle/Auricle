@@ -64,7 +64,9 @@ anywhere with no Node.
 - Whisper end-to-end test (needs the base.en model, ~10 s CPU):
   `cargo test -p auricle-stt --test whisper_e2e -- --ignored`.
 - Latency benchmarks: `cargo run --release -p auricle-latency-bench --
-  --stt whisper-local --model base.en` (see `benches/RESULTS.md`).
+  --stt whisper-local --model base.en` (see `benches/RESULTS.md`). For the
+  GPU, add `--features auricle-stt/vulkan --target-dir target/vk` before the
+  `--`; `--cpu` after it keeps that build on the processor.
 
 ## Feature flags
 

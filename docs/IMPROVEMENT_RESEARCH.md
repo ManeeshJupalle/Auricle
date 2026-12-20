@@ -275,6 +275,10 @@ Five at most, in the order a first-time user would notice.
    stops at `small` (`ui/src/views/Settings.tsx:249`), chosen when everything
    ran on the CPU. Adding one is a table row
    (`crates/auricle-stt/src/model.rs:33`).
+   *Measured 2026-12-19, and not added:* `large-v3-turbo` was less accurate
+   than `small.en` with the short audio window the pipeline uses, and fell
+   behind with the full one. `small.en` on the GPU is the larger model that
+   works. Numbers in [benches/RESULTS.md](../benches/RESULTS.md).
 5. **Offer to record when a call starts (L).** The most noticeable and the most
    expensive. It must be opt-in to fit the privacy promises.
 

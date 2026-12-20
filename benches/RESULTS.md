@@ -55,3 +55,68 @@ know speech ended until the hangover elapses.
 
 Reproduce: `cargo run --release -p auricle-latency-bench -- --stt <provider>
 [--model base.en] [--repeat 2]` with provider keys in env.
+
+## Local Whisper on the GPU
+
+Measured 2026-12-19 on the same laptop's GTX 1660 Ti (6 GB, driver 617.42)
+with a Vulkan build (`--features auricle-stt/vulkan`, `GGML_NATIVE=OFF`).
+Two inputs: the fixture above, 3 runs, and a 60 s clip of a conference talk
+(one speaker, a live audience; not in the repo), 1 run. Latencies in ms.
+
+| model | partial p50 | p95 | final p50 | p95 | model load | GPU memory |
+|---|---|---|---|---|---|---|
+| base.en, fixture | 123 | 290 | 146 | 329 | 1.3 s | 0.8 GB |
+| small.en, fixture | 218 | 397 | 226 | 254 | 3.4 s | 1.2 GB |
+| base.en, talk | 175 | 329 | 210 | 1 106 | | |
+| small.en, talk | 254 | 402 | 362 | 1 305 | | |
+
+The talk's final p95 is its slowest final, and it is about the same for both
+models. It is mostly not inference: the 500 ms VAD hangover, the interim that
+was ahead of it in the queue, then its own decode (0.2 to 0.4 s). The one
+exception is a short final that used its retries: 1.2 s, where it took 4.3 s
+before the limits below.
+
+### The decode limits
+
+Before 2026-12-19 a decode had no limit, and the GPU showed what that cost.
+On the CPU most interims are dropped before they run. On the GPU every one
+is decoded, including the first 1.2 s of each line, cut off mid-word, where
+the decoder most often repeats a phrase until its 220 tokens run out. A poor
+decode was then retried at up to five higher temperatures. The same talk,
+before and after each chunk got a token limit and interims a single pass:
+
+| model | worst partial before | after | worst final before | after | word errors before | after |
+|---|---|---|---|---|---|---|
+| base.en, GPU | 3 918 | 348 | 3 790 | 1 106 | 18 | 18 |
+| small.en, GPU | 3 732 | 619 | 6 442 | 1 305 | 13 | 13 |
+| base.en, CPU | 2 951 | 3 004 | 4 921 | 6 270 | 18 | 18 |
+
+The final text was identical before and after in all three. On the CPU the
+finals took the same time to decode (36.3 s and 35.9 s in total); the
+difference in the row is which interims ran ahead of them. Word errors are
+out of 186, against a reference typed for this test and not checked against
+the talk's published transcript: one clip, so a rough guide and no more.
+
+### large-v3-turbo: measured, not added
+
+The same talk, on the GPU:
+
+- **With the shortened audio window the pipeline uses,** it kept up
+  (partial p50 about 0.3 s) but made 19 to 36 word errors over four runs with
+  different retry settings, against 13 for `small.en`. It finishes a cut-off
+  chunk with words nobody said, and loops on short ones. The 5-bit quantized
+  file ranged from 10 to 94 errors over three runs.
+- **With the full 30 s window,** an interim took 1.0 s and a final 6.6 s on
+  average (41 s at worst). It fell behind, shed 6 chunks and lost 4 finals.
+  The quantized file averaged 3.2 s a final and shed 2 chunks.
+- It loads in 10 to 12 s and takes 2.3 GB of GPU memory (4 s and 1.3 GB
+  quantized), on a card the summary model also wants.
+
+`small.en` with the full window made 8 errors against 13, at partial p50
+386 and final p50 628. That is not adopted: one clip on one card, and a
+slower dedicated card may not keep up with it.
+
+Reproduce: `cargo run --release -p auricle-latency-bench --features
+auricle-stt/vulkan --target-dir target/vk -- --stt whisper-local --model
+small.en [--cpu] [--wav clip_16k_mono.wav]`. Every event is printed with its
+latency, and finals with their text.

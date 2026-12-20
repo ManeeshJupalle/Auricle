@@ -366,6 +366,19 @@ fn transcribe(
     let audio_ctx = (samples.len() / 320 + 128).clamp(192, 1500) as i32;
     params.set_audio_ctx(audio_ctx);
 
+    // Left alone, a decode that goes wrong is slow as well as wrong. The
+    // decoder repeats a phrase until its 220 tokens run out, and a poor decode
+    // is tried again at up to five higher temperatures, each free to do the
+    // same. On a GTX 1660 Ti that took small.en 8.4 s for one 1.2 s interim
+    // and 4.3 s for a 1.7 s final, and every line behind them waited. So no
+    // chunk may decode to more tokens than speech of its length could need,
+    // and an interim, on screen only until the next one, gets a single pass.
+    // A final keeps its retries: they are what gets it out of a loop.
+    params.set_max_tokens(max_tokens(chunk.kind, samples.len(), chunk.sample_rate_hz));
+    if chunk.kind == ChunkKind::Interim {
+        params.set_temperature_inc(0.0);
+    }
+
     state
         .full(params, samples)
         .map_err(|e| Error::Stt(format!("whisper inference: {e}")))?;
@@ -414,6 +427,17 @@ fn transcribe(
         t_end_ms: chunk.t_end_ms,
         text,
     }))
+}
+
+/// The most tokens a chunk may decode to. Whisper writes at most 224 for a
+/// full 30 s window, 7.5 a second. A final gets twice that rate. An interim,
+/// where a cut-off tail costs nothing, gets a little over it.
+fn max_tokens(kind: ChunkKind, samples: usize, sample_rate_hz: u32) -> i32 {
+    let (spare, per_second) = match kind {
+        ChunkKind::Interim => (16, 10),
+        ChunkKind::Final => (24, 15),
+    };
+    (spare + samples as u64 * per_second / u64::from(sample_rate_hz)) as i32
 }
 
 fn prompt_is_fresh(prompt_end_ms: u64, chunk_start_ms: u64) -> bool {
@@ -469,6 +493,15 @@ mod tests {
         assert_eq!(dedicated_gpu(&devices(&[CPU, IGPU])), None);
         assert_eq!(dedicated_gpu(&devices(&[CPU])), None);
         assert_eq!(dedicated_gpu(&devices(&[])), None);
+    }
+
+    #[test]
+    fn a_chunk_decodes_to_no_more_tokens_than_its_length_could_need() {
+        // 1.2 s, the shortest chunk there is.
+        assert_eq!(max_tokens(ChunkKind::Interim, 19_200, 16_000), 28);
+        assert_eq!(max_tokens(ChunkKind::Final, 19_200, 16_000), 42);
+        // A long final's limit is past whisper's own 220 and changes nothing.
+        assert!(max_tokens(ChunkKind::Final, 15 * 16_000, 16_000) > 220);
     }
 
     #[test]

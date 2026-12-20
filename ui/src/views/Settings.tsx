@@ -247,9 +247,9 @@ export function Settings() {
             onChange={(e) => save({ whisper_model: e.target.value })}
           >
             <option value="base.en">base.en: English, keeps up with live speech</option>
-            <option value="small.en">small.en: English, more accurate, too slow for live on most laptops</option>
+            <option value="small.en">small.en: English, more accurate, needs a graphics card for live speech on most laptops</option>
             <option value="base">base: any language</option>
-            <option value="small">small: any language, too slow for live on most laptops</option>
+            <option value="small">small: any language, needs a graphics card for live speech on most laptops</option>
           </select>
           {saved === 'whisper_model' && <span className="saved">Saved</span>}
         </label>
