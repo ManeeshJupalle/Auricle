@@ -16,6 +16,7 @@ export interface DictationCheck {
   hotkey_error: string | null;
   engine_up: boolean;
   provider: DictationProvider | null;
+  starts_with_windows: boolean;
 }
 
 export interface CheckLine {
@@ -41,7 +42,15 @@ export function checkLines(check: DictationCheck): CheckLine[] {
   const engine: CheckLine = check.engine_up
     ? { ok: true, text: 'The engine is running.' }
     : { ok: false, text: "The engine isn't answering, so dictation can't start yet." };
-  return [hotkey, engine, providerLine(check.provider)];
+  const startup: CheckLine = check.starts_with_windows
+    ? { ok: true, text: 'Auricle starts with Windows, so the hotkey is ready after a restart.' }
+    : {
+        ok: false,
+        text:
+          "Auricle doesn't start with Windows, so the hotkey works only once you've opened " +
+          'the app. Tray → Start with Windows changes that.',
+      };
+  return [hotkey, engine, providerLine(check.provider), startup];
 }
 
 function providerLine(p: DictationProvider | null): CheckLine {

@@ -27,8 +27,9 @@
                  Compressed="yes"
                  SummaryCodepage="!(loc.TauriCodepage)"/>
 
-        <!-- AURICLE PATCH (one of two changes to tauri-bundler 2.x's stock
-             template; the other is StopInstalledEngine below): dual-purpose
+        <!-- AURICLE PATCH (one of three changes to tauri-bundler 2.x's stock
+             template; the others are StopInstalledEngine and
+             RemoveStartWithWindows below): dual-purpose
              package defaulting to a per-user,
              no-elevation install (%LOCALAPPDATA%\Programs). Install
              per-machine instead with:
@@ -64,9 +65,18 @@
         <CustomAction Id="StopInstalledEngine" Directory="INSTALLDIR" Execute="immediate" Impersonate="yes" Return="ignore"
             ExeCommand="powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command &quot;$here = $PWD.Path.TrimEnd('\') + '\'; Get-Process -Name auricle -ErrorAction SilentlyContinue | Where-Object [\{] $_.Path -and $_.Path.StartsWith($here, 'OrdinalIgnoreCase') [\}] | Stop-Process -Force&quot;" />
 
+        <!-- AURICLE PATCH: take the tray's Start with Windows entry away with
+             the app (src/autostart.rs writes it, under this name). Only on a
+             real uninstall: an upgrade removes the old version too, and
+             deleting the entry then would turn the switch off with every
+             update. -->
+        <CustomAction Id="RemoveStartWithWindows" Directory="INSTALLDIR" Execute="immediate" Impersonate="yes" Return="ignore"
+            ExeCommand="reg.exe delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v &quot;Auricle Copilot&quot; /f" />
+
         <InstallExecuteSequence>
             <RemoveShortcuts>Installed AND NOT UPGRADINGPRODUCTCODE</RemoveShortcuts>
             <Custom Action="StopInstalledEngine" Before="InstallValidate">REMOVE~="ALL" OR WIX_UPGRADE_DETECTED</Custom>
+            <Custom Action="RemoveStartWithWindows" Before="InstallValidate">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
         </InstallExecuteSequence>
 
         <Media Id="1" Cabinet="app.cab" EmbedCab="yes" />

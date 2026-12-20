@@ -8,6 +8,7 @@ const healthy: DictationCheck = {
   hotkey_error: null,
   engine_up: true,
   provider: { id: 'whisper-local', local: true, ready: true, detail: null, is_default: true },
+  starts_with_windows: true,
 };
 
 describe('dictation setup check', () => {
@@ -50,6 +51,14 @@ describe('dictation setup check', () => {
     expect(lines[2].ok).toBe(false);
     expect(lines[2].text).toContain('leaves this machine');
     expect(lines[2].text).toContain('dictation_provider');
+  });
+
+  it('says the hotkey needs the app opened when it does not start with Windows', () => {
+    expect(checkLines(healthy)[3].text).toContain('ready after a restart');
+    const line = checkLines({ ...healthy, starts_with_windows: false })[3];
+    expect(line.ok).toBe(false);
+    expect(line.text).toContain("only once you've opened the app");
+    expect(line.text).toContain('Tray → Start with Windows');
   });
 
   it('passes on why a provider is not ready', () => {

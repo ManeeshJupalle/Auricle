@@ -253,6 +253,10 @@ first use, SHA-256 verified.
   seconds, which stops it; a recording it doesn't own keeps running.
 - The app checks for updates on launch and from the tray; every update is
   signature-verified before it installs ([RELEASING.md](RELEASING.md)).
+- Tray → **Start with Windows** (off by default) starts the app in the tray
+  when you sign in, so the hotkeys work without opening it first; no window
+  opens. It is the entry Task Manager lists under Startup apps, and
+  uninstalling removes it.
 
 </details>
 
@@ -268,8 +272,9 @@ first use, SHA-256 verified.
   memory only, until your next dictation or until the app quits.
 - Prefer press-to-start, press-to-paste? Put `[dictation]` / `mode = "toggle"`
   in `%LOCALAPPDATA%\auricle\overlay.toml` (the key is `[hotkeys] dictate`).
-- Tray → **Dictation setup** checks the hotkey, the engine, and which provider
-  will hear you: local `whisper-local` unless you choose otherwise.
+- Tray → **Dictation setup** checks the hotkey, the engine, which provider
+  will hear you (local `whisper-local` unless you choose otherwise), and
+  whether the app starts with Windows.
 - Dictation can't start while a meeting is recording.
 - Settings → Transcription → **Tidy dictation with the LLM above** (off by
   default) has the summaries LLM fix punctuation, capitals and filler words

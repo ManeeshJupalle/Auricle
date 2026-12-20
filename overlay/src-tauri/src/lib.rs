@@ -14,6 +14,7 @@
 //! Origin header — exactly the trust model the engine documents.
 
 mod ask;
+mod autostart;
 mod config;
 mod dictate;
 mod dictation;
@@ -276,6 +277,21 @@ fn toggle_hide_from_share(app: &tauri::AppHandle, item: &CheckMenuItem<tauri::Wr
     }
 }
 
+/// The tray's Start with Windows item was clicked. Windows has already
+/// flipped its tick, so the tick is what was asked for.
+fn toggle_start_with_windows(app: &tauri::AppHandle, item: &CheckMenuItem<tauri::Wry>) {
+    let Ok(on) = item.is_checked() else { return };
+    if let Err(e) = autostart::set(on) {
+        // The tick must not claim what didn't happen.
+        let _ = item.set_checked(!on);
+        let to = if on { "on" } else { "off" };
+        notify(
+            app,
+            format!("Start with Windows could not be turned {to}: {e}"),
+        );
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct AskRequest {
     question: String,
@@ -374,6 +390,7 @@ async fn dictation_check(app: tauri::AppHandle) -> serde_json::Value {
         "hotkey_error": hotkey.err(),
         "engine_up": engine_up,
         "provider": provider,
+        "starts_with_windows": autostart::is_on(),
     })
 }
 
@@ -1080,9 +1097,12 @@ pub fn run() {
         // A relaunch focuses the dashboard, same as the first launch, and
         // is the user asking for a working app: the watcher brings an
         // engine up even if it had given up or the last one wasn't ours.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        // One by Windows at sign-in opens no window, as below.
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             app.state::<AppState>().engine_kick.notify_one();
-            open_dashboard(app.clone());
+            if !args.iter().any(|arg| arg == autostart::FLAG) {
+                open_dashboard(app.clone());
+            }
         }))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(
@@ -1192,6 +1212,10 @@ pub fn run() {
                 CheckMenuItemBuilder::with_id("hide-from-share", "Hide copilot from screen shares")
                     .checked(hidden_from_share)
                     .build(app)?;
+            let autostart_item =
+                CheckMenuItemBuilder::with_id("start-with-windows", "Start with Windows")
+                    .checked(autostart::is_on())
+                    .build(app)?;
             let menu = MenuBuilder::new(app)
                 .text("start", "Start recording")
                 .text("stop", "Stop recording")
@@ -1201,6 +1225,7 @@ pub fn run() {
                 .text("dictation-setup", "Dictation setup")
                 .text("copy-dictation", "Copy last dictation")
                 .item(&hide_item)
+                .item(&autostart_item)
                 .separator()
                 .text("check-updates", "Check for updates")
                 .text("quit", "Quit overlay")
@@ -1211,6 +1236,7 @@ pub fn run() {
                 .menu(&menu)
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "hide-from-share" => toggle_hide_from_share(app, &hide_item),
+                    "start-with-windows" => toggle_start_with_windows(app, &autostart_item),
                     "start" => tray_action(app.clone(), "start"),
                     "stop" => tray_action(app.clone(), "stop"),
                     "dashboard" => open_dashboard(app.clone()),
@@ -1255,8 +1281,11 @@ pub fn run() {
             // Launching the app shows the dashboard (it waits for the
             // engine spawned above to answer /health). The copilot overlay
             // stays hotkey-summoned — a tray-only launch looked like
-            // nothing happened.
-            open_dashboard(app.handle().clone());
+            // nothing happened. A launch by Windows at sign-in is the
+            // exception: nobody asked for a window, so it stays in the tray.
+            if !std::env::args().any(|arg| arg == autostart::FLAG) {
+                open_dashboard(app.handle().clone());
+            }
             Ok(())
         })
         .on_window_event(|window, event| match event {

@@ -37,6 +37,11 @@
   says when it has heard you and your computer, or why a device wouldn't
   open. It listens for at most a minute, only while that step is open, and
   records nothing.
+- **Auricle can start with Windows.** After a restart the dictation hotkey
+  did nothing until you opened the app. The tray now has **Start with
+  Windows**, off by default: the app then starts in the tray when you sign in
+  and opens no window. **Dictation setup** says which way it is set, the tick
+  follows Task Manager's Startup switch, and uninstalling removes the entry.
 - **Windows can name the engine.** `auricle.exe` carried no version details.
   Its Properties now show "Auricle engine", the product and the version, as
   the app's already did.
