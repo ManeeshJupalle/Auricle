@@ -141,7 +141,7 @@ pub trait Screen {
 
 /// Show `pill` and make sure that didn't activate it. If it did, give the
 /// foreground straight back and hide again; false then.
-fn show_checked(screen: &impl Screen, pill: isize) -> bool {
+pub(crate) fn show_checked(screen: &impl Screen, pill: isize) -> bool {
     let before = screen.foreground();
     screen.show_without_activating(pill);
     if screen.foreground() != pill {
@@ -245,7 +245,7 @@ fn place(app: &tauri::AppHandle) {
 }
 
 #[cfg(windows)]
-mod os {
+pub(crate) mod os {
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, GetGUIThreadInfo, GetWindowRect, SetForegroundWindow, SetWindowPos,
@@ -331,7 +331,7 @@ mod os {
 }
 
 #[cfg(not(windows))]
-mod os {
+pub(crate) mod os {
     use super::Screen;
 
     pub struct Os;

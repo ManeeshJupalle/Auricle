@@ -15,10 +15,12 @@
 
 mod ask;
 mod autostart;
+mod calls;
 mod config;
 mod dictate;
 mod dictation;
 mod engine;
+mod offer;
 mod pill;
 mod sse;
 mod ws;
@@ -214,10 +216,13 @@ fn hide_from_screen_share(app: &tauri::AppHandle, hide: bool) -> Result<(), Stri
         None => Err("the card's window is missing".to_string()),
     };
     // The pill may not exist (it could not be built); the card is what counts.
-    let result = result.and(match app.get_webview_window(pill::LABEL) {
-        Some(win) => set_capture_excluded(&win, hide),
-        None => Ok(()),
-    });
+    // The call offer exists only once its switch has been on.
+    let result = [pill::LABEL, offer::LABEL]
+        .into_iter()
+        .filter_map(|label| app.get_webview_window(label))
+        .fold(result, |result, win| {
+            result.and(set_capture_excluded(&win, hide))
+        });
     result.map_err(|e| {
         if hide {
             format!(
@@ -290,6 +295,46 @@ fn toggle_start_with_windows(app: &tauri::AppHandle, item: &CheckMenuItem<tauri:
             format!("Start with Windows could not be turned {to}: {e}"),
         );
     }
+}
+
+/// The tray's Offer to record calls item was clicked. Windows has already
+/// flipped its tick, so the tick is what was asked for. It takes effect now
+/// and is kept in overlay.toml for the next launch. Off the main thread,
+/// where building the offer's window could hang.
+fn toggle_offer_calls(
+    app: &tauri::AppHandle,
+    item: &CheckMenuItem<tauri::Wry>,
+    hidden_from_share: bool,
+) {
+    let Ok(on) = item.is_checked() else { return };
+    let (app, item) = (app.clone(), item.clone());
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = calls::switch(&app, on, hidden_from_share) {
+            // The tick must not claim what didn't happen.
+            let _ = item.set_checked(!on);
+            notify(
+                &app,
+                format!("Offering to record calls could not be turned on: {e}."),
+            );
+            return;
+        }
+        if let Err(e) = config::save_offer_to_record_calls(on) {
+            notify(
+                &app,
+                format!(
+                    "Offering to record calls is {} until you quit, but that could not be \
+                     saved for next time: {e}.",
+                    if on { "on" } else { "off" }
+                ),
+            );
+        }
+    });
+}
+
+/// One of the call offer's buttons was pressed.
+#[tauri::command]
+async fn offer_answer(app: tauri::AppHandle, record: bool) {
+    calls::answer(&app, record).await;
 }
 
 #[derive(Debug, Deserialize)]
@@ -1152,6 +1197,8 @@ pub fn run() {
             }),
             last_dictation: Arc::default(),
         })
+        .manage(calls::Calls::default())
+        .manage(offer::OfferState::default())
         .setup(move |app| {
             // Hotkey registration: a conflict (another app owns the
             // combination) must be visible in the overlay, not silent.
@@ -1181,6 +1228,21 @@ pub fn run() {
                 );
                 let state = app.state::<AppState>();
                 state.hotkey_warnings.lock().unwrap().push(warning);
+            }
+            // On unless switched off: watch for a call app on the microphone
+            // and offer to record. Before the screen-share switch, which
+            // covers its window.
+            let mut offers_calls = false;
+            if cfg.overlay.offer_to_record_calls {
+                match calls::switch(app.handle(), true, false) {
+                    Ok(()) => offers_calls = true,
+                    Err(e) => {
+                        let state = app.state::<AppState>();
+                        state.hotkey_warnings.lock().unwrap().push(format!(
+                            "Offering to record calls could not be turned on: {e}."
+                        ));
+                    }
+                }
             }
             // Opt-in: keep the card out of screen shares and recordings. After
             // the pill, which it covers too.
@@ -1216,6 +1278,9 @@ pub fn run() {
                 CheckMenuItemBuilder::with_id("start-with-windows", "Start with Windows")
                     .checked(autostart::is_on())
                     .build(app)?;
+            let offer_item = CheckMenuItemBuilder::with_id("offer-calls", "Offer to record calls")
+                .checked(offers_calls)
+                .build(app)?;
             let menu = MenuBuilder::new(app)
                 .text("start", "Start recording")
                 .text("stop", "Stop recording")
@@ -1226,6 +1291,7 @@ pub fn run() {
                 .text("copy-dictation", "Copy last dictation")
                 .item(&hide_item)
                 .item(&autostart_item)
+                .item(&offer_item)
                 .separator()
                 .text("check-updates", "Check for updates")
                 .text("quit", "Quit overlay")
@@ -1237,6 +1303,10 @@ pub fn run() {
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "hide-from-share" => toggle_hide_from_share(app, &hide_item),
                     "start-with-windows" => toggle_start_with_windows(app, &autostart_item),
+                    "offer-calls" => {
+                        let hidden = hide_item.is_checked().unwrap_or(false);
+                        toggle_offer_calls(app, &offer_item, hidden);
+                    }
                     "start" => tray_action(app.clone(), "start"),
                     "stop" => tray_action(app.clone(), "stop"),
                     "dashboard" => open_dashboard(app.clone()),
@@ -1319,7 +1389,8 @@ pub fn run() {
             get_init,
             hide_overlay,
             resize_overlay,
-            dictation_check
+            dictation_check,
+            offer_answer
         ])
         .build(tauri::generate_context!())
         .expect("error while running the overlay");

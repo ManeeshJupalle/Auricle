@@ -20,11 +20,12 @@ export default defineConfig({
   },
   build: {
     target: 'chrome110',
-    // The overlay, and the dictation pill's own window.
+    // The overlay, and the windows of the dictation pill and the call offer.
     rolldownOptions: {
       input: {
         main: fileURLToPath(new URL('index.html', import.meta.url)),
         pill: fileURLToPath(new URL('pill.html', import.meta.url)),
+        offer: fileURLToPath(new URL('offer.html', import.meta.url)),
       },
     },
   },

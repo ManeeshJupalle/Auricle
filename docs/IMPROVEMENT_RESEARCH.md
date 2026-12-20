@@ -284,6 +284,17 @@ Five at most, in the order a first-time user would notice.
    works. Numbers in [benches/RESULTS.md](../benches/RESULTS.md).
 5. **Offer to record when a call starts (L).** The most noticeable and the most
    expensive. It must be opt-in to fit the privacy promises.
+   *Built 2026-12-20* in `overlay/src-tauri/src/calls.rs` and `offer.rs`,
+   with the tray's **Offer to record calls** to turn it off. It ships on by
+   default, the owner's decision that day, and not opt-in as written above:
+   it only ever asks, and what it reads is which programs have the
+   microphone, never sound. The signal is the audio
+   session API (`IAudioSessionManager2` on each microphone): which processes
+   have a running stream. The registry's record of microphone use
+   (`CapabilityAccessManager\ConsentStore\microphone`) was tried first and
+   is no longer written on Windows build 26300: a browser held the microphone
+   and no entry appeared. Checked with a browser page holding the microphone;
+   not checked against a real Zoom or Teams call.
 
 ## Unconfirmed
 

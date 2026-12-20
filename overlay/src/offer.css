@@ -1,0 +1,100 @@
+/* The offer to record a call. Its window is transparent around the card and
+   never takes focus; the buttons still take clicks. Tokens are the
+   overlay's own (styles.css), and red means what it means there: the mic
+   is live. */
+
+.offer-stage {
+  height: 100%;
+  padding: 8px;
+}
+
+.offer {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 16px;
+  background: var(--panel-grad);
+  border: 1px solid var(--edge-strong);
+  box-shadow: var(--card-shadow);
+  font-size: 12.5px;
+  line-height: 1.35;
+  color: var(--text);
+}
+
+.offer[hidden] {
+  display: none;
+}
+
+.offer-words {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: center;
+  column-gap: 9px;
+  row-gap: 2px;
+}
+
+.offer-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--focus);
+}
+
+.offer[data-kind='recording'] .offer-dot {
+  background: var(--accent);
+  box-shadow: 0 0 8px var(--accent-glow);
+}
+
+.offer-text {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--text-strong);
+}
+
+.offer-hint {
+  grid-column: 2;
+  color: var(--dim);
+}
+
+.offer-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.offer:not([data-kind='asking']) {
+  justify-content: center;
+}
+
+.offer:not([data-kind='asking']) .offer-actions {
+  display: none;
+}
+
+.offer-btn {
+  height: 28px;
+  padding: 0 14px;
+  border-radius: 9px;
+  border: 1px solid var(--edge-strong);
+  background: transparent;
+  font: inherit;
+  font-weight: 500;
+  color: var(--text-soft);
+  cursor: pointer;
+}
+
+.offer-btn:hover {
+  background: var(--hover);
+}
+
+.offer-btn.primary {
+  border-color: transparent;
+  background: var(--accent);
+  color: #fff;
+}
+
+.offer-btn.primary:hover {
+  background: var(--accent-deep);
+}

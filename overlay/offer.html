@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Auricle call offer</title>
+  </head>
+  <body>
+    <div class="offer-stage">
+      <div id="offer" class="offer" role="status" aria-live="polite" hidden>
+        <div class="offer-words">
+          <span class="offer-dot" aria-hidden="true"></span>
+          <span class="offer-text"></span>
+          <span class="offer-hint"></span>
+        </div>
+        <div class="offer-actions">
+          <button id="later" class="offer-btn" type="button">Not now</button>
+          <button id="record" class="offer-btn primary" type="button">Record</button>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/src/offer.ts"></script>
+  </body>
+</html>

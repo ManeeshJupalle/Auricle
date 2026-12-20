@@ -66,6 +66,17 @@
   of the audio fails, it is left as it was. Starting a recording or a
   dictation stops a run by itself. Summaries are not rewritten, and Deepgram,
   which only follows live speech, can't be used for this.
+- **The app can offer to record when a call starts.** Nothing reminded you
+  to record, so the meeting you forgot to start was gone. The tray now has
+  **Offer to record calls**, on by default. With it on, when Zoom, Teams,
+  Slack, Discord, Webex, WhatsApp, Telegram, Signal or a browser has held the
+  microphone for a few seconds, a small prompt asks **Record this call?**
+  without taking focus from the call. It goes away by itself, a call is asked
+  about once, and nothing is recorded unless you press **Record**. The watch
+  reads only which programs have a microphone stream running; it opens no
+  device, and it doesn't run while the item is unticked. Untick it to turn
+  the prompt off; the choice is kept as `offer_to_record_calls` under
+  `[overlay]` in `overlay.toml`.
 - **Windows can name the engine.** `auricle.exe` carried no version details.
   Its Properties now show "Auricle engine", the product and the version, as
   the app's already did.

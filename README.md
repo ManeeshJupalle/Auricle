@@ -262,6 +262,15 @@ first use, SHA-256 verified.
   when you sign in, so the hotkeys work without opening it first; no window
   opens. It is the entry Task Manager lists under Startup apps, and
   uninstalling removes it.
+- Tray → **Offer to record calls** (on by default; untick it to turn it
+  off) watches for a call starting. When Zoom, Teams, Slack, Discord, Webex, WhatsApp, Telegram,
+  Signal or a browser has held the microphone for a few seconds, a small
+  prompt in the card's corner asks **Record this call?** It doesn't take
+  focus from the call, it goes away by itself after 25 seconds or when the
+  app lets go of the microphone, and a call is asked about once. Nothing is
+  recorded unless you press **Record**. A browser is on the list for the
+  calls made in one, so any page that listens for a few seconds gets the
+  prompt too.
 
 </details>
 
@@ -319,11 +328,17 @@ privacy-default rules come from the architecture doc.
   menu. It takes effect at once and is remembered as
   `hide_from_screen_share = true` under `[overlay]` in
   `%LOCALAPPDATA%\auricle\overlay.toml`. It is off by default, it uses
-  Windows' `WDA_EXCLUDEFROMCAPTURE`, and it hides the card and the dictation
-  pill from captures only: anyone looking at your screen still sees them, and
-  other software can tell a window is excluded. The dashboard is not hidden.
+  Windows' `WDA_EXCLUDEFROMCAPTURE`, and it hides the card, the dictation
+  pill and the offer to record a call from captures only: anyone looking at
+  your screen still sees them, and other software can tell a window is
+  excluded. The dashboard is not hidden.
 - **No continuous surveillance.** The screen is captured only on an explicit
-  hotkey press. No background screenshot loop, no keylogging.
+  hotkey press. No background screenshot loop, no keylogging. **Offer to
+  record calls** is the one thing that watches, and it is on until you untick
+  it in the tray: every two seconds the app asks Windows which programs have
+  a microphone stream running, and checks the names against its list of call
+  apps. It opens no device and hears nothing, it keeps no record of what it
+  saw, nothing it sees leaves the app, and unticked it doesn't run.
 - **Privacy defaults.** OCR text and questions are processed in memory; nothing
   screen-derived is stored unless `copilot.retain_context = true`. Fully-local
   operation (Windows OCR + Ollama) is the default configuration.

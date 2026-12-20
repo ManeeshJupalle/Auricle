@@ -77,6 +77,9 @@ pub struct OverlaySection {
     /// Keep the copilot card out of screen shares and recordings
     /// (`WDA_EXCLUDEFROMCAPTURE`). Off unless the user turns it on.
     pub hide_from_screen_share: bool,
+    /// Watch for a call app on the microphone and offer to record. On
+    /// unless the user turns it off.
+    pub offer_to_record_calls: bool,
 }
 
 impl Default for OverlaySection {
@@ -87,6 +90,7 @@ impl Default for OverlaySection {
             engine_url: "http://127.0.0.1:4820".to_string(),
             transcript_window_min: 10,
             hide_from_screen_share: false,
+            offer_to_record_calls: true,
         }
     }
 }
@@ -120,15 +124,35 @@ impl OverlayConfig {
 /// the overlay would not read the setting back from: one that isn't TOML, or
 /// one [`OverlayConfig::parse`] rejects and so ignores whole.
 pub fn with_hide_from_screen_share(text: &str, hide: bool) -> Result<String, String> {
+    with_switch(text, "hide_from_screen_share", hide, |cfg| {
+        cfg.overlay.hide_from_screen_share
+    })
+}
+
+/// The same for `[overlay] offer_to_record_calls`.
+pub fn with_offer_to_record_calls(text: &str, on: bool) -> Result<String, String> {
+    with_switch(text, "offer_to_record_calls", on, |cfg| {
+        cfg.overlay.offer_to_record_calls
+    })
+}
+
+/// `text` with one of the tray's switches set under `[overlay]`; `read`
+/// says what the overlay would read back.
+fn with_switch(
+    text: &str,
+    key: &str,
+    on: bool,
+    read: fn(&OverlayConfig) -> bool,
+) -> Result<String, String> {
     let unreadable = "overlay.toml has something in it Auricle can't read";
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|_| unreadable.to_string())?;
     doc.entry("overlay")
         .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
         .as_table_like_mut()
         .ok_or_else(|| unreadable.to_string())?
-        .insert("hide_from_screen_share", toml_edit::value(hide));
+        .insert(key, toml_edit::value(on));
     let edited = doc.to_string();
-    if OverlayConfig::parse(&edited).overlay.hide_from_screen_share != hide {
+    if read(&OverlayConfig::parse(&edited)) != on {
         return Err(unreadable.to_string());
     }
     Ok(edited)
@@ -137,6 +161,15 @@ pub fn with_hide_from_screen_share(text: &str, hide: bool) -> Result<String, Str
 /// Remember the tray's screen-share choice in overlay.toml, creating the
 /// file if there is none.
 pub fn save_hide_from_screen_share(hide: bool) -> Result<(), String> {
+    save(|text| with_hide_from_screen_share(text, hide))
+}
+
+/// Remember the tray's call-offer choice in overlay.toml.
+pub fn save_offer_to_record_calls(on: bool) -> Result<(), String> {
+    save(|text| with_offer_to_record_calls(text, on))
+}
+
+fn save(edit: impl Fn(&str) -> Result<String, String>) -> Result<(), String> {
     let dir = data_dir().ok_or("LOCALAPPDATA is not set")?;
     let path = dir.join("overlay.toml");
     let text = match std::fs::read_to_string(&path) {
@@ -144,7 +177,7 @@ pub fn save_hide_from_screen_share(hide: bool) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e.to_string()),
     };
-    let edited = with_hide_from_screen_share(&text, hide)?;
+    let edited = edit(&text)?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     std::fs::write(&path, edited).map_err(|e| e.to_string())
 }
@@ -191,6 +224,23 @@ mod tests {
             1,
             "{shown}"
         );
+    }
+
+    #[test]
+    fn offering_to_record_calls_is_on_until_turned_off_and_keeps_the_other_switch() {
+        assert!(OverlayConfig::parse("").overlay.offer_to_record_calls);
+        let text = "[overlay]\nhide_from_screen_share = true # in demos\n";
+        assert!(OverlayConfig::parse(text).overlay.offer_to_record_calls);
+        let off = with_offer_to_record_calls(text, false).unwrap();
+        assert!(off.contains("# in demos"), "{off}");
+        let cfg = OverlayConfig::parse(&off);
+        assert!(!cfg.overlay.offer_to_record_calls);
+        assert!(cfg.overlay.hide_from_screen_share);
+
+        let on = with_offer_to_record_calls(&off, true).unwrap();
+        assert!(OverlayConfig::parse(&on).overlay.offer_to_record_calls);
+        assert_eq!(on.matches("offer_to_record_calls").count(), 1, "{on}");
+        assert!(with_offer_to_record_calls("[overlay]\ncorner = 5\n", false).is_err());
     }
 
     #[test]
