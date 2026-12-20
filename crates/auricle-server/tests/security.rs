@@ -126,6 +126,8 @@ async fn token_mode_guards_every_route_that_holds_data() {
     for path in [
         "/api/v1/sessions",
         "/api/v1/sessions/s1/stop",
+        "/api/v1/sessions/s1/retranscribe",
+        "/api/v1/sessions/s1/retranscribe/stop",
         "/api/v1/sessions/s1/summarize",
         "/api/v1/peek",
         "/api/v1/ask",
@@ -427,6 +429,8 @@ async fn rest_refuses_another_page_on_this_machine() {
         for path in [
             "/api/v1/shutdown",
             "/api/v1/sessions/s1/stop",
+            "/api/v1/sessions/s1/retranscribe",
+            "/api/v1/sessions/s1/retranscribe/stop",
             "/api/v1/sound-check",
         ] {
             let resp = client

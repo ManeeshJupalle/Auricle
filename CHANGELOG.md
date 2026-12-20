@@ -56,6 +56,16 @@
   gone, the first words of a line arrive in about 0.25 s on a GTX 1660 Ti.
   Settings now says these models need a graphics card for live speech, where
   it called them too slow.
+- **A saved meeting can be transcribed again.** A meeting recorded with
+  **Keep audio recordings** on now has **Transcribe again**: Auricle reads the
+  saved audio and writes a new transcript, with whichever model or provider
+  you pick. That is the way back when a key was refused mid-meeting, and a
+  way to use a larger local model than your processor can keep up with live,
+  since nothing has to keep up. The transcript you have stays until the new
+  one is complete and is replaced only then; if you stop the run, or any piece
+  of the audio fails, it is left as it was. Starting a recording or a
+  dictation stops a run by itself. Summaries are not rewritten, and Deepgram,
+  which only follows live speech, can't be used for this.
 - **Windows can name the engine.** `auricle.exe` carried no version details.
   Its Properties now show "Auricle engine", the product and the version, as
   the app's already did.

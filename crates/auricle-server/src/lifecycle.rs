@@ -93,22 +93,26 @@ impl Lifecycle {
         self.take(State::Dictating(id.to_string()))
     }
 
-    fn take(&mut self, next: State) -> Result<(), LifecycleError> {
+    /// What a start would be told now: nothing, while the slot is free.
+    pub fn free(&self) -> Result<(), LifecycleError> {
         if self.closed {
             return Err(LifecycleError::ShuttingDown);
         }
         match &self.state {
-            State::Idle => {
-                self.state = next;
-                self.control = SessionControl::default();
-                self.capturing = false;
-                Ok(())
-            }
+            State::Idle => Ok(()),
             State::Recording(active) | State::Stopping(active) => {
                 Err(LifecycleError::Busy(active.clone()))
             }
             State::Dictating(_) => Err(LifecycleError::Dictating),
         }
+    }
+
+    fn take(&mut self, next: State) -> Result<(), LifecycleError> {
+        self.free()?;
+        self.state = next;
+        self.control = SessionControl::default();
+        self.capturing = false;
+        Ok(())
     }
 
     /// Claim the go-ahead to open capture: false if a stop got here first.

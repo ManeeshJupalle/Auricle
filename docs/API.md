@@ -103,7 +103,11 @@ $ curl http://127.0.0.1:4820/api/v1/health
 
 `state` is the lifecycle state machine: `idle` → `recording` → `stopping` → `idle`.
 The response also carries `pid`, the daemon's process id, which this capture
-predates.
+predates, and `retranscribing`: `null`, or
+`{"session": …, "done_ms": …, "total_ms": …}` while a saved meeting is being
+transcribed again (see
+[POST /sessions/{id}/retranscribe](#post-apiv1sessionsidretranscribe--stop)).
+`state` stays `idle` during such a run: it uses no device.
 
 ## GET /api/v1/devices
 
@@ -383,7 +387,8 @@ Rename: body `{"title": "New name"}` → `200 {"id": …, "title": …}`.
 
 Deletes any retained audio files, then the session row, transcript, summaries,
 and any asks retained for it → `200 {"id": …, "deleted": true}`. `409` while
-that session is actively recording; `404` unknown id. Audio goes first because
+that session is actively recording or being transcribed again; `404` unknown
+id. Audio goes first because
 it lives outside the database: if it can't be removed, for example because
 another program holds a file open, the answer is `500`, the meeting stays
 listed, and some of its audio may already be gone. Deleting again works. Freed
@@ -404,6 +409,56 @@ is what lets the dashboard seek without re-downloading the file. Only exists
 for sessions recorded with `retain_raw_audio`; otherwise `404`. Any other
 `channel` is `400`. Same bearer middleware as every other route, and it also
 takes `?token=` (see the top of this page).
+
+## POST /api/v1/sessions/{id}/retranscribe · stop
+
+Write a finished meeting a new transcript from its retained audio. The body is
+optional: `{"stt_provider": "groq-whisper"}` picks who transcribes, and without
+it the default provider does. The model, graphics card, language and redaction
+settings are read as a new recording would read them.
+
+```
+$ curl -i -X POST http://127.0.0.1:4820/api/v1/sessions/s19f31016d52/retranscribe \
+    -H "Content-Type: application/json" \
+    -d '{"stt_provider":"whisper-local"}'
+HTTP/1.1 202 Accepted
+content-type: application/json
+
+{"id":"s19f31016d52","status":"transcribing","stt_provider":"whisper-local","total_ms":120000}
+
+$ curl http://127.0.0.1:4820/api/v1/health
+{"active_session":null,"pid":23716,"retranscribing":{"done_ms":4100,"session":"s19f31016d52","total_ms":120000},"state":"idle","status":"ok","version":"0.5.6"}
+```
+
+Answers `202` once the provider is loaded and the run is under way, which for
+a local model not yet downloaded includes the download. `total_ms` is the
+length of the meeting's tracks added together. The run goes on by itself:
+progress and the outcome come as `retranscribe_started`,
+`retranscribe_progress` and `retranscribe_finished` on the WebSocket, and
+`/health` names the run while it lasts.
+
+The transcript on record is not touched until the new one is complete. Every
+piece of the audio is transcribed, none is shed, and the new lines replace the
+old ones in one transaction, at the times they were spoken. With them,
+`stt_provider` becomes the new provider, `meta.transcription_stopped` goes,
+and `meta.retranscribed.at` records when. A run that is stopped, that fails
+on any piece of the audio, or that hears nothing where there were lines
+leaves everything as it was and says why in `retranscribe_finished`.
+Summaries and the title are never rewritten.
+
+Starting a recording or a dictation ends a run, as a stop would: neither waits
+for it. One meeting is transcribed at a time.
+
+| status | when |
+|---|---|
+| `400` | an unknown provider, one whose key is not set, or one that only transcribes live speech (Deepgram) |
+| `404` | unknown id |
+| `409` | the meeting has no retained audio on disk; a recording or a dictation is in progress; another meeting is being transcribed again; or the run was stopped while its model was still loading |
+| `503` | the daemon is shutting down |
+
+`POST /api/v1/sessions/{id}/retranscribe/stop` gives up on the run →
+`200 {"id": …, "status": "stopping"}`, then `retranscribe_finished` with
+`"outcome":"stopped"`. `409` when that meeting is not being transcribed.
 
 ## GET /api/v1/sessions/{id}/export?format=md
 
@@ -865,6 +920,9 @@ Event types:
 | `ask_error` | ask_id, message | an ask failed (upstream LLM error, screen capture failure) |
 | `device_lost` | session, channel, message | a capture device failed mid-session; sent within about a second, once per channel. The session keeps running on the other channel and the lost device is not reopened. Also sent as a session starts, for a side with no device at all (see POST /sessions) |
 | `transcription_stopped` | session, channels, message, at_ms, audio_kept | a meeting's transcription stopped by itself: a cloud key refused (Deepgram, or HTTP 401–404 from a Groq or OpenAI-compatible endpoint) or a provider that went away. Sent once per channel that stops; `channels` lists every channel stopped so far, `at_ms` is the session time of the first stop, and `message` is the provider's reason. With `audio_kept` the session goes on recording audio until it is stopped; without, it ends by itself once both channels have stopped. Also saved as `meta.transcription_stopped` (see [Crash recovery](#crash-recovery)) |
+| `retranscribe_started` | session, stt_provider, total_ms | a saved meeting is being transcribed again from its retained audio; `total_ms` is the length of its tracks added together |
+| `retranscribe_progress` | session, done_ms, total_ms | how much of that audio has been read, about once a second; rides the lossy lane |
+| `retranscribe_finished` | session, outcome, message, lines | the run is over. `outcome` is `replaced` (the new transcript, `lines` long, took the old one's place), `stopped`, or `failed`; for the last two the old transcript is as it was and `message` says why, where there is a reason to give. Also sent for a run that never got going, whose caller has the error |
 | `error` | session, message | recoverable engine/provider errors; `session` is empty on a stream-lag notice |
 | `lag` | dropped_partials, dropped_answer_deltas | sent to a slow consumer after partials or answer fragments were dropped for it; both are running totals for the connection |
 
@@ -1040,4 +1098,5 @@ $ curl http://127.0.0.1:4820/api/v1/sessions/s19f3102fb19
 
 A session whose transcription stopped by itself keeps
 `meta.transcription_stopped`: the same `channels`, `message`, `at_ms` and
-`audio_kept` as the `transcription_stopped` event.
+`audio_kept` as the `transcription_stopped` event. Transcribing the meeting
+again removes it.

@@ -29,7 +29,8 @@ mod ws;
 pub use api::{build_router, build_router_with_reader, serve, serve_engine};
 pub use engine::{
     AudioSource, Dictated, DictationError, DictationParams, DictationStarted, Engine,
-    EngineOptions, StartParams, Sweep,
+    EngineOptions, RetranscribeError, RetranscribeParams, RetranscribeStarted, RetranscribeStatus,
+    StartParams, Sweep,
 };
 pub use events::WsEvent;
 pub use export::render_markdown_full;

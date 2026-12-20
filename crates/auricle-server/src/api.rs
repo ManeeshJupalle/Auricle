@@ -14,7 +14,8 @@ use serde_json::json;
 use tokio::sync::{broadcast, Notify};
 
 use crate::engine::{
-    DictationError, DictationParams, Engine, EngineOptions, StartError, StartParams, StopError,
+    DictationError, DictationParams, Engine, EngineOptions, RetranscribeError, RetranscribeParams,
+    StartError, StartParams, StopError,
 };
 use crate::events::WsEvent;
 use crate::export::render_markdown_full;
@@ -93,6 +94,11 @@ fn router(
         )
         .route("/api/v1/sessions/{id}/audio/{channel}", get(session_audio))
         .route("/api/v1/sessions/{id}/stop", post(stop_session))
+        .route("/api/v1/sessions/{id}/retranscribe", post(retranscribe))
+        .route(
+            "/api/v1/sessions/{id}/retranscribe/stop",
+            post(stop_retranscribe),
+        )
         .route("/api/v1/sessions/{id}/export", get(export_session))
         .route("/api/v1/sessions/{id}/summarize", post(summarize_session))
         .route("/api/v1/dictation/start", post(start_dictation))
@@ -305,6 +311,7 @@ async fn retention_loop(engine: Arc<Engine>) {
 async fn shutdown_on_signal(engine: Arc<Engine>) {
     stop_signal().await;
     engine.begin_shutdown();
+    engine.end_retranscription(false).await;
     if let Some(id) = engine.active_session() {
         eprintln!("\nstopping active session {id} (Ctrl+C again to force quit) ...");
         tokio::select! {
@@ -392,6 +399,7 @@ async fn request_shutdown(State(state): State<AppState>) -> Response {
     let engine = state.engine.clone();
     let exit = state.shutdown.clone();
     tokio::spawn(async move {
+        engine.end_retranscription(false).await;
         if let Some(id) = engine.active_session() {
             eprintln!("stopping active session {id} ...");
             stop_for_exit(&engine, &id).await;
@@ -593,6 +601,7 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "pid": std::process::id(),
         "state": state.engine.lifecycle_state(),
         "active_session": state.engine.active_session(),
+        "retranscribing": state.engine.retranscription(),
     }))
 }
 
@@ -1057,6 +1066,51 @@ async fn stop_session(State(state): State<AppState>, Path(id): Path<String>) -> 
     }
 }
 
+/// POST /api/v1/sessions/{id}/retranscribe — transcribe a saved meeting again
+/// from its retained audio. The body (`{"stt_provider": "groq-whisper"}`) is
+/// optional. Answers 202 once the run is under way; the transcript on record
+/// stays until `retranscribe_finished` says it was replaced.
+async fn retranscribe(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<RetranscribeParams>>,
+) -> Response {
+    let params = body.map(|Json(params)| params).unwrap_or_default();
+    match state.engine.start_retranscription(&id, params).await {
+        Ok(started) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "id": started.id,
+                "status": "transcribing",
+                "stt_provider": started.stt_provider,
+                "total_ms": started.total_ms,
+            })),
+        )
+            .into_response(),
+        Err(RetranscribeError::NotFound) => not_found(&id),
+        Err(RetranscribeError::Invalid(message)) => {
+            (StatusCode::BAD_REQUEST, Json(json!({"error": message}))).into_response()
+        }
+        Err(e @ RetranscribeError::ShuttingDown) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+        Err(RetranscribeError::Internal(e)) => internal(e.to_string()),
+        Err(e) => conflict(&e.to_string()),
+    }
+}
+
+/// POST /api/v1/sessions/{id}/retranscribe/stop — give up on the run. The
+/// transcript the meeting had is untouched.
+async fn stop_retranscribe(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    if state.engine.stop_retranscription(&id) {
+        Json(json!({"id": id, "status": "stopping"})).into_response()
+    } else {
+        conflict(&format!("session {id} is not being transcribed again"))
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct ListQuery {
     q: Option<String>,
@@ -1140,6 +1194,14 @@ async fn delete_session(State(state): State<AppState>, Path(id): Path<String>) -
         )
             .into_response();
     }
+    // Its audio is being read, and its lines are about to be written.
+    if state
+        .engine
+        .retranscription()
+        .is_some_and(|run| run.session == id)
+    {
+        return conflict("this meeting is being transcribed again; stop that first");
+    }
     let engine = state.engine.clone();
     let target = id.clone();
     let deleted = off_runtime(move || engine.delete_session(&target)).await;
@@ -1213,8 +1275,6 @@ async fn backup(State(state): State<AppState>) -> Response {
 /// tower-http's ServeFile: retained WAVs can be hours long, so they are
 /// streamed from disk with Range/206 support — which is also what lets the
 /// UI's click-timestamp-to-seek work without re-downloading the file.
-// FUTURE: re-transcribe a stored session with a different provider from
-// these WAVs.
 async fn session_audio(
     State(state): State<AppState>,
     Path((id, channel)): Path<(String, String)>,

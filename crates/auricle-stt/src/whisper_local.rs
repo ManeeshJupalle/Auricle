@@ -199,13 +199,22 @@ impl SttSession for WhisperSession {
     fn drops(&self) -> SttDrops {
         self.shared.dropped.totals()
     }
+
+    fn backlog(&self) -> usize {
+        self.shared.backlog()
+    }
 }
 
-/// A session dropped without `finish` (a start that failed after opening it)
-/// must not leave its worker parked forever, holding whisper state.
+/// A session dropped without `finish` (a start that failed after opening it,
+/// or a run that was stopped) must not leave its worker parked forever,
+/// holding whisper state, nor decoding what it still holds: nobody is left to
+/// read the text. A worker `finish` took is left to wind down on its own.
 impl Drop for WhisperSession {
     fn drop(&mut self) {
         self.shared.close();
+        if self.worker.is_some() {
+            self.shared.queue.lock().unwrap().clear();
+        }
     }
 }
 

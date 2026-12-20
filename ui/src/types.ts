@@ -28,6 +28,15 @@ export type WsEvent =
   | { type: 'dictation_stopped'; id: string }
   | { type: 'device_lost'; session: string; channel: string; message: string }
   | ({ type: 'transcription_stopped'; session: string } & TranscriptionStopped)
+  | { type: 'retranscribe_started'; session: string; stt_provider: string; total_ms: number }
+  | { type: 'retranscribe_progress'; session: string; done_ms: number; total_ms: number }
+  | {
+      type: 'retranscribe_finished';
+      session: string;
+      outcome: 'replaced' | 'stopped' | 'failed';
+      message: string | null;
+      lines: number;
+    }
   | { type: 'error'; session: string; message: string }
   | { type: 'lag'; dropped_partials: number };
 
@@ -50,6 +59,8 @@ export interface Health {
   version: string;
   state: 'idle' | 'recording' | 'stopping';
   active_session: string | null;
+  /** The saved meeting being transcribed again, while one is. */
+  retranscribing: { session: string; done_ms: number; total_ms: number } | null;
 }
 
 export interface DeviceInfo {

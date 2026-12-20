@@ -96,4 +96,11 @@ pub trait SttSession: Send {
     fn drops(&self) -> SttDrops {
         SttDrops::default()
     }
+    /// Chunks waiting, plus the final being worked on. A caller in no hurry
+    /// feeds while this is low, and so never fills a queue that sheds when
+    /// full; at zero, every final fed has had its event sent. Always zero
+    /// from a session that queues nothing.
+    fn backlog(&self) -> usize {
+        0
+    }
 }

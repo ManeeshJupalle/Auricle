@@ -6,7 +6,7 @@ import type {
   TranscriptionStopped,
   WsEvent,
 } from './types';
-import { transcriptionStoppedLine } from './words';
+import { retranscribedLine, transcriptionStoppedLine, type Retranscribed } from './words';
 
 // Normalized transcript state, two layers:
 //
@@ -83,6 +83,10 @@ interface AuricleState {
    * on, so the notice stays until the engine lets go of the session.
    */
   startCancelled: boolean;
+  /** A saved meeting being transcribed again, and how much of its audio is read. */
+  retranscribing: { session: string; doneMs: number; totalMs: number } | null;
+  /** How the last such run ended, until another starts. */
+  retranscribed: Retranscribed | null;
   droppedPartials: number;
   /** Bumped whenever the session list may have changed (start/stop/retitle). */
   sessionsVersion: number;
@@ -220,6 +224,9 @@ export function liveStatus(s: AuricleState): string {
     s.conn === 'reconnecting' && 'Connection lost, reconnecting.',
     engine,
     s.notice,
+    // No figure: one changing every second would talk over everything else.
+    s.retranscribing && 'Transcribing a saved meeting again.',
+    s.retranscribed && retranscribedLine(s.retranscribed),
     s.activeSession && s.deviceLost && `Audio device lost: ${s.deviceLost}.`,
     s.activeSession && s.transcriptionStopped && transcriptionStoppedLine(s.transcriptionStopped),
     s.activeSession && s.lastError && `Error: ${s.lastError}.`,
@@ -249,6 +256,8 @@ export const useAuricle = create<AuricleState>((set, get) => ({
   download: null,
   downloadFor: null,
   startCancelled: false,
+  retranscribing: null,
+  retranscribed: null,
   droppedPartials: 0,
   sessionsVersion: 0,
   settingsVersion: 0,
@@ -389,6 +398,45 @@ export const useAuricle = create<AuricleState>((set, get) => ({
           set({ notice: null, download: null, downloadFor: null });
         }
         break;
+      case 'retranscribe_started':
+        set({
+          retranscribing: { session: ev.session, doneMs: 0, totalMs: ev.total_ms },
+          retranscribed: null,
+          // A model it had to download first is in.
+          ...(get().downloadFor === ev.session
+            ? { notice: null, download: null, downloadFor: null }
+            : {}),
+        });
+        break;
+      case 'retranscribe_progress':
+        if (get().retranscribing?.session === ev.session) {
+          set({
+            retranscribing: { session: ev.session, doneMs: ev.done_ms, totalMs: ev.total_ms },
+          });
+        }
+        break;
+      case 'retranscribe_finished':
+        set({
+          retranscribing: null,
+          // A run that never got going told its caller why, and nobody else
+          // knew of it.
+          ...(get().retranscribing?.session === ev.session
+            ? {
+                retranscribed: {
+                  session: ev.session,
+                  outcome: ev.outcome,
+                  message: ev.message,
+                  lines: ev.lines,
+                },
+              }
+            : {}),
+          ...(get().downloadFor === ev.session
+            ? { notice: null, download: null, downloadFor: null }
+            : {}),
+          // A replaced transcript is reread by whoever has the meeting open.
+          sessionsVersion: get().sessionsVersion + 1,
+        });
+        break;
       case 'session_updated':
         // Currently: the post-stop auto-title landed.
         set({ sessionsVersion: get().sessionsVersion + 1 });
@@ -453,6 +501,11 @@ export const useAuricle = create<AuricleState>((set, get) => ({
       set({
         engineState: health.state,
         activeSession: health.active_session,
+        retranscribing: health.retranscribing && {
+          session: health.retranscribing.session,
+          doneMs: health.retranscribing.done_ms,
+          totalMs: health.retranscribing.total_ms,
+        },
         sessionsVersion: get().sessionsVersion + 1,
       });
       if (detail) {

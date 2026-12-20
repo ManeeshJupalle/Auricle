@@ -271,6 +271,9 @@ Five at most, in the order a first-time user would notice.
    (`crates/auricle-server/src/api.rs:1215`), and the way back from finding 1.
    `feed_wav` (`engine.rs:2068`) is a start, but it loads the whole file, and
    the 8-chunk queue (`crates/auricle-stt/src/queue.rs:18`) would drop speech.
+   *Built 2026-12-19* in `crates/auricle-server/src/engine/retranscribe.rs`:
+   the tracks are read in blocks, and a piece is fed only when the session
+   has room, so the queue never fills.
 4. **A larger Whisper model for GPU users (S, plus a benchmark).** Settings
    stops at `small` (`ui/src/views/Settings.tsx:249`), chosen when everything
    ran on the CPU. Adding one is a table row

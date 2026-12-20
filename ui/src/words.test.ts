@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { hasMatch, markParts } from './components/Marked';
-import { pickLabel } from './components/Sidebar';
+import { canTranscribeSaved, pickLabel, savedPickLabel } from './components/Sidebar';
 import { byMeeting } from './views/Search';
 import type { ProviderInfo, SearchMatch } from './types';
 import {
@@ -10,6 +10,7 @@ import {
   gpuTurnedOffNote,
   providerName,
   providerPlace,
+  retranscribedLine,
   ollamaPlace,
   providerWhere,
   templateName,
@@ -236,6 +237,56 @@ describe('pickLabel', () => {
     expect(pickLabel(provider({ ready: false }))).toBe('Whisper on this machine, downloads first');
     expect(pickLabel(provider({ id: 'openai-compat', kind: 'cloud-batch', ready: false }))).toBe(
       'OpenAI-compatible in the cloud, not ready',
+    );
+  });
+});
+
+describe('transcribing saved audio again', () => {
+  const provider = (over: Partial<ProviderInfo>): ProviderInfo => ({
+    id: 'whisper-local',
+    kind: 'local',
+    ready: true,
+    detail: '',
+    default: true,
+    ...over,
+  });
+  const run = { session: 's3', lines: 0, message: null };
+
+  it('offers every ready provider but one that only follows live speech', () => {
+    expect(canTranscribeSaved(provider({}))).toBe(true);
+    expect(canTranscribeSaved(provider({ ready: false }))).toBe(true);
+    expect(canTranscribeSaved(provider({ id: 'groq-whisper', kind: 'cloud-batch' }))).toBe(true);
+    expect(canTranscribeSaved(provider({ id: 'groq-whisper', kind: 'cloud-batch', ready: false }))).toBe(
+      false,
+    );
+    const deepgram = provider({ id: 'deepgram', kind: 'cloud-streaming' });
+    expect(canTranscribeSaved(deepgram)).toBe(false);
+    expect(savedPickLabel(deepgram)).toBe('Deepgram, live speech only');
+    expect(savedPickLabel(provider({ id: 'groq-whisper', kind: 'cloud-batch' }))).toBe(
+      'Groq Whisper in the cloud',
+    );
+  });
+
+  it('says the old transcript was replaced only when it was', () => {
+    expect(retranscribedLine({ ...run, outcome: 'replaced', lines: 42 })).toBe(
+      'Transcribed again. The new transcript, 42 lines, replaced the old one.',
+    );
+    expect(retranscribedLine({ ...run, outcome: 'replaced', lines: 1 })).toContain('1 line,');
+  });
+
+  it('says the transcript is as it was after a stop or a failure', () => {
+    expect(retranscribedLine({ ...run, outcome: 'stopped' })).toBe(
+      'Transcribing again was stopped. The transcript is as it was.',
+    );
+    expect(
+      retranscribedLine({ ...run, outcome: 'stopped', message: 'a recording or a dictation started' }),
+    ).toBe(
+      'Transcribing again stopped because a recording or a dictation started. The transcript is as it was.',
+    );
+    expect(
+      retranscribedLine({ ...run, outcome: 'failed', message: 'no speech was heard in the saved audio' }),
+    ).toBe(
+      'The new transcript was not finished: no speech was heard in the saved audio. The transcript is as it was.',
     );
   });
 });

@@ -157,6 +157,19 @@ export const api = {
       json<{ id: string; status: string }>(r),
     ),
 
+  // Answers once the run is under way. How it ends comes over the socket.
+  retranscribe: (id: string, body: { stt_provider?: string }) =>
+    fetch(`/api/v1/sessions/${encodeURIComponent(id)}/retranscribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }).then((r) => json<{ id: string; stt_provider: string; total_ms: number }>(r)),
+
+  stopRetranscribe: (id: string) =>
+    fetch(`/api/v1/sessions/${encodeURIComponent(id)}/retranscribe/stop`, {
+      method: 'POST',
+    }).then((r) => json<{ id: string; status: string }>(r)),
+
   settings: () => fetch('/api/v1/settings').then((r) => json<Settings>(r)),
 
   putSettings: (patch: Settings) =>

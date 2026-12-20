@@ -114,6 +114,14 @@ impl SharedQueue {
         queued + self.final_in_hand.load(Ordering::Relaxed) as usize
     }
 
+    /// Chunks waiting for the worker, plus the final it is on. The worker
+    /// reports a final done by coming back for the next chunk, after sending
+    /// that final's event, so zero means every final's event is out.
+    pub fn backlog(&self) -> usize {
+        let q = self.queue.lock().unwrap();
+        q.len() + self.final_in_hand.load(Ordering::Relaxed) as usize
+    }
+
     /// The worker's next chunk. Coming back for one is how it reports the
     /// last one fully handled, whatever became of it: a final that yields no
     /// text, or fails, emits no `SttEvent::Final` to count.
@@ -413,6 +421,24 @@ pub(crate) mod tests {
         shared.push(chunk(ChunkKind::Interim, 3));
         assert_eq!(queued_seqs(&shared), [1, 2], "two ahead: seq 3 skipped");
         assert_eq!(shared.dropped.totals(), SttDrops::default(), "not shed");
+    }
+
+    #[test]
+    fn the_backlog_counts_a_final_until_the_worker_is_done_with_it() {
+        let shared = SharedQueue::new();
+        assert_eq!(shared.backlog(), 0);
+        shared.push(chunk(ChunkKind::Final, 0));
+        shared.push(chunk(ChunkKind::Final, 1));
+        assert_eq!(shared.backlog(), 2);
+
+        shared.next_chunk().unwrap(); // seq 0 in inference
+        assert_eq!(shared.backlog(), 2, "taken, and not yet done");
+        shared.next_chunk().unwrap(); // seq 0 done, seq 1 in inference
+        assert_eq!(shared.backlog(), 1);
+        // Coming back to an empty queue is the worker saying seq 1 is done,
+        // whether or not it had any text.
+        assert!(shared.next_chunk().is_none());
+        assert_eq!(shared.backlog(), 0);
     }
 
     #[test]

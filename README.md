@@ -81,7 +81,11 @@ Search lists the matching lines with their timestamps across every meeting,
 and picking one opens the meeting there. On a finished transcript, the
 **session map** shows who spoke when over the whole recording; click anywhere
 in it to jump the transcript there. With raw-audio retention on (it is off by
-default), playback follows the transcript and the map seeks the audio too.
+default), playback follows the transcript and the map seeks the audio too, and
+**Transcribe again** writes the meeting a new transcript from that audio: with
+a larger model than could keep up live, another provider, or after a key was
+refused mid-meeting. The transcript you have stays until the new one is
+complete.
 
 ### Summaries
 
@@ -247,8 +251,9 @@ first use, SHA-256 verified.
 - If transcription stops by itself mid-meeting, say a cloud key is refused or
   runs out of credit, the app says so with the provider's reason, and so does
   the meeting in the dashboard, then and afterwards. With **Keep audio
-  recordings** on, the audio goes on recording until you stop; without it, the
-  recording ends.
+  recordings** on, the audio goes on recording until you stop, and
+  **Transcribe again** on that meeting fills in what was missed; without it,
+  the recording ends.
 - Quitting during the app's own recording takes a second Quit within 10
   seconds, which stops it; a recording it doesn't own keeps running.
 - The app checks for updates on launch and from the tray; every update is
@@ -431,6 +436,16 @@ Attendee's (API-first, swappable STT) and ships them as one lightweight daemon.
   resuming without it would misalign playback, or at a 36 h track length, near
   the most one WAV can hold. The transcript carries on. The other way round
   too: if transcription stops, retained audio keeps going until the stop.
+- **Transcribe again** reads a meeting's retained tracks one after the other
+  through the same speech detector and chunker as a live meeting, so lines
+  land at the times they were spoken. Nothing is in a hurry, so each piece is
+  handed over only when the provider has room for it: the queue that sheds
+  under live load never fills. The new lines are held in memory and replace
+  the old ones in one database transaction, and only if every piece came
+  back: a stop, one failed piece, or silence where there were lines leaves the
+  old transcript as it was. Starting a recording or a dictation stops a run,
+  so neither waits for it. Summaries and the title are not rewritten, and
+  Deepgram, which only follows live speech, can't be picked.
 - With Deepgram, a short line's final can land 1.5 s or more after the speech
   ends: the server can sit on it until asked, and Auricle asks 1.5 s after the
   last audio. Audio Deepgram never answers is replayed once on a new connection,

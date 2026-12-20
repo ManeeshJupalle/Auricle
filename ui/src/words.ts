@@ -37,6 +37,30 @@ export function transcriptionStoppedLine(t: TranscriptionStopped, at?: string): 
   return `${which} stopped at ${at}: ${why}${after}`;
 }
 
+/** How a run to transcribe a saved meeting again ended. */
+export interface Retranscribed {
+  session: string;
+  outcome: 'replaced' | 'stopped' | 'failed';
+  message: string | null;
+  lines: number;
+}
+
+/** What a meeting says once a run to transcribe it again is over. */
+export function retranscribedLine(r: Retranscribed): string {
+  if (r.outcome === 'replaced') {
+    const lines = r.lines === 1 ? '1 line' : `${r.lines} lines`;
+    return `Transcribed again. The new transcript, ${lines}, replaced the old one.`;
+  }
+  const kept = 'The transcript is as it was.';
+  if (r.outcome === 'stopped') {
+    return r.message
+      ? `Transcribing again stopped because ${r.message}. ${kept}`
+      : `Transcribing again was stopped. ${kept}`;
+  }
+  const why = (r.message ?? 'it stopped unexpectedly').replace(/\.?$/, '.');
+  return `The new transcript was not finished: ${why} ${kept}`;
+}
+
 /**
  * Why the graphics card is off, from the engine's `gpu_turned_off` setting:
  * it turns the card off itself when the engine before it died transcribing on

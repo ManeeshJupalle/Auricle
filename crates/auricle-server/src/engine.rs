@@ -27,6 +27,11 @@ use crate::retention::{SweepClock, SECS_PER_DAY};
 use crate::ring::TranscriptRing;
 use crate::store::Store;
 
+mod retranscribe;
+pub use retranscribe::{
+    RetranscribeError, RetranscribeParams, RetranscribeStarted, RetranscribeStatus,
+};
+
 const TARGET_RATE_HZ: u32 = 16_000;
 /// Finals + lifecycle events: sized so a consumer must fall an entire
 /// meeting behind before anything important is lost.
@@ -446,6 +451,8 @@ pub struct Engine {
     /// The latest dictation, from its start until a stop or cancel claims it.
     /// Its text is held here, in memory, that long and no longer.
     dictation: Mutex<Option<DictationHandle>>,
+    /// The saved meeting being transcribed again, while one is.
+    retranscription: Mutex<Option<Arc<retranscribe::Job>>>,
     /// Holds the data root's lock for as long as this engine lives.
     _data_root_lock: std::fs::File,
 }
@@ -498,6 +505,7 @@ impl Engine {
             ring,
             ask_history: Arc::default(),
             dictation: Mutex::new(None),
+            retranscription: Mutex::new(None),
             _data_root_lock: data_root_lock,
         }))
     }
@@ -750,6 +758,9 @@ impl Engine {
         params: StartParams,
         control: SessionControl,
     ) -> std::result::Result<(), StartError> {
+        // A saved meeting being transcribed again gives way: the processor
+        // or the card is this meeting's now, and the old transcript stays.
+        self.end_retranscription(true).await;
         // Settings stored via PUT /settings overlay the TOML config so the
         // web UI's Settings view actually controls behavior. Precedence:
         // request params > settings store > config file. Unreadable settings
@@ -1536,6 +1547,9 @@ impl Engine {
         id: &str,
         language: Option<String>,
     ) -> std::result::Result<PreparedDictation, StartError> {
+        // As a meeting's start does: a saved meeting being transcribed again
+        // gives way.
+        self.end_retranscription(true).await;
         let store = self.store.clone();
         // Unreadable settings stop the start, as for a meeting.
         let settings = crate::api::off_runtime(move || store.all_settings())

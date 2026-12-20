@@ -190,6 +190,10 @@ impl SttSession for BatchSession {
     fn drops(&self) -> SttDrops {
         self.shared.dropped.totals()
     }
+
+    fn backlog(&self) -> usize {
+        self.shared.backlog()
+    }
 }
 
 /// A session dropped without `finish` (a start that failed after opening it,

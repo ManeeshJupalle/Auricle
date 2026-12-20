@@ -16,12 +16,14 @@ import {
 } from '../components/SessionMap';
 import { fmtTs, TurnDoc, type TurnDocHandle } from '../components/TurnDoc';
 import { TapeLegend, WhereMark } from '../components/TwoVoices';
+import { canTranscribeSaved, savedPickLabel } from '../components/Sidebar';
 import { VuMeter } from '../components/VuMeter';
 import { buildTurns, useAuricle, type Row } from '../store';
 import {
   providerName,
   providerPlace,
   providerWhere,
+  retranscribedLine,
   templateName,
   transcriptionStoppedLine,
   withoutRepeatedTitle,
@@ -33,6 +35,7 @@ const reducedMotion =
 import type {
   AskInfo,
   LlmProviderInfo,
+  ProviderInfo,
   SessionDetail,
   TemplateInfo,
   TranscriptionStopped,
@@ -137,10 +140,19 @@ export function SessionView({
   const llmProvider = llmPick ?? llmDefault;
   const [summarizing, setSummarizing] = useState(false);
 
+  // Transcribing the saved audio again.
+  const run = useAuricle((s) => s.retranscribing);
+  const lastRun = useAuricle((s) => s.retranscribed);
+  const [sttProviders, setSttProviders] = useState<ProviderInfo[]>([]);
+  const [againOpen, setAgainOpen] = useState(false);
+  const [againPick, setAgainPick] = useState('');
+  const [againStarting, setAgainStarting] = useState(false);
+
   useEffect(() => {
     setTab('transcript');
     setDetail(null);
     setError(null);
+    setAgainOpen(false);
     if (!isLive) {
       api.session(sessionId).then(setDetail).catch((e) => setError((e as Error).message));
     }
@@ -177,6 +189,7 @@ export function SessionView({
       .providers()
       .then((body) => {
         setLlmProviders(body.llm);
+        setSttProviders(body.providers);
         setTemplates(body.templates);
         const ready = body.llm.filter((p) => p.ready);
         const preferred = ready.find((p) => p.default) ?? ready[0];
@@ -365,6 +378,39 @@ export function SessionView({
     }
   };
 
+  const againHere = run?.session === sessionId;
+  const againPercent = run && run.totalMs > 0 ? Math.floor((100 * run.doneMs) / run.totalMs) : 0;
+  const againProvider =
+    againPick ||
+    (sttProviders.find((p) => p.default && canTranscribeSaved(p)) ??
+      sttProviders.find(canTranscribeSaved))?.id ||
+    '';
+  const againBlocked =
+    engineState !== 'idle'
+      ? 'Available once the recording stops'
+      : run
+        ? 'Another meeting is being transcribed again'
+        : undefined;
+
+  const transcribeAgain = async () => {
+    setAgainStarting(true);
+    setError(null);
+    try {
+      await api.retranscribe(sessionId, { stt_provider: againProvider });
+      setAgainOpen(false);
+    } catch (e) {
+      setError(`Transcribing again did not start: ${(e as Error).message}`);
+    } finally {
+      setAgainStarting(false);
+    }
+  };
+
+  const stopAgain = () => {
+    api
+      .stopRetranscribe(sessionId)
+      .catch((e) => setError(`Transcribing again was not stopped: ${(e as Error).message}`));
+  };
+
   const summarize = async () => {
     setSummarizing(true);
     setError(null);
@@ -511,25 +557,84 @@ export function SessionView({
                   <WhereMark place={providerPlace(detail.stt_provider)} />
                   {providerWhere(detail.stt_provider)}
                 </span>
-                {detail.transcript.length > 0 && (
-                  <a
-                    className="btn quiet header-export"
-                    title="Save as a Markdown file"
-                    href={api.exportUrl(sessionId)}
-                    download={`${sessionId}.md`}
-                    onClick={(e) => {
-                      if (!readToken()) return;
-                      e.preventDefault();
-                      void saveExport();
-                    }}
-                  >
-                    Export
-                  </a>
-                )}
+                <span className="header-actions">
+                  {hasAudio && !againHere && !againOpen && (
+                    <button
+                      className="btn quiet header-again"
+                      title={againBlocked ?? 'Write a new transcript from the saved audio'}
+                      disabled={againBlocked !== undefined}
+                      onClick={() => setAgainOpen(true)}
+                    >
+                      Transcribe again
+                    </button>
+                  )}
+                  {detail.transcript.length > 0 && (
+                    <a
+                      className="btn quiet header-export"
+                      title="Save as a Markdown file"
+                      href={api.exportUrl(sessionId)}
+                      download={`${sessionId}.md`}
+                      onClick={(e) => {
+                        if (!readToken()) return;
+                        e.preventDefault();
+                        void saveExport();
+                      }}
+                    >
+                      Export
+                    </a>
+                  )}
+                </span>
               </>
             )
           )}
         </div>
+        {againHere ? (
+          <div className="again running">
+            <p>
+              Transcribing again: {againPercent}% of the audio read. The transcript you have stays
+              until the new one is complete.
+            </p>
+            <button className="btn" onClick={stopAgain}>
+              Stop
+            </button>
+          </div>
+        ) : againOpen && hasAudio ? (
+          <div className="again">
+            <p>
+              Auricle reads this meeting’s saved audio and writes a new transcript. The one you
+              have stays until the new one is complete, and is then replaced. Summaries stay as
+              they are.
+            </p>
+            <label className="control">
+              <span>Transcribed by</span>
+              <select value={againProvider} onChange={(e) => setAgainPick(e.target.value)}>
+                {sttProviders.map((p) => (
+                  <option key={p.id} value={p.id} disabled={!canTranscribeSaved(p)}>
+                    {savedPickLabel(p)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button
+              className="btn accent"
+              onClick={transcribeAgain}
+              disabled={againStarting || !againProvider || againBlocked !== undefined}
+              title={againBlocked}
+            >
+              {againStarting ? 'Starting…' : 'Transcribe again'}
+            </button>
+            <button className="btn quiet" onClick={() => setAgainOpen(false)}>
+              Cancel
+            </button>
+          </div>
+        ) : (
+          !isLive &&
+          lastRun?.session === sessionId && (
+            <div className="again">
+              <p>{retranscribedLine(lastRun)}</p>
+            </div>
+          )
+        )}
         {!loadFailed && <div className="tabs">
           <button
             className={`tab ${tab === 'transcript' ? 'active' : ''}`}

@@ -1388,10 +1388,57 @@ input[type='search']::-webkit-search-cancel-button {
   display: none;
 }
 
-.header-export {
+/* One group, so the two never part when the row wraps. */
+.header-actions {
+  display: flex;
+  gap: 18px;
   margin-left: auto;
+}
+
+.header-export,
+.header-again {
   min-height: 32px;
   padding: 0 4px;
+}
+
+/* Transcribing a saved meeting again: the offer, the progress, the result. */
+.again {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px 12px;
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--hair);
+  border-radius: 14px;
+}
+
+.again > p {
+  flex: 1 1 100%;
+  color: var(--ink-2);
+  font-size: var(--t-ui);
+  line-height: 1.4;
+}
+
+.again > p:only-child {
+  flex-basis: auto;
+}
+
+.again.running {
+  flex-wrap: nowrap;
+  align-items: center;
+}
+
+.again.running > p {
+  flex: 1 1 0;
+}
+
+.again .control {
+  flex: 1 1 220px;
+}
+
+.again .btn {
+  flex: none;
 }
 
 .header-meters {
@@ -3322,6 +3369,7 @@ button.hit:hover {
 
   .session-view.reading .session-title-row,
   .session-view.reading .session-meta-row,
+  .session-view.reading .again,
   .session-view.reading .back-link,
   .session-view.reading .banner.passing {
     display: none;
@@ -3585,7 +3633,7 @@ button.hit:hover {
     text-align: left;
   }
 
-  .header-export {
+  .header-actions {
     margin-left: 0;
   }
 

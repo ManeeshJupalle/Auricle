@@ -54,6 +54,17 @@ export const firstUseNote = (p: ProviderInfo): boolean => !p.ready && p.kind ===
 /** Whether a picker offers this provider. */
 export const canPick = (p: ProviderInfo): boolean => p.ready || firstUseNote(p);
 
+/**
+ * Whether saved audio can go to this provider. One that only follows live
+ * speech can't take it.
+ */
+export const canTranscribeSaved = (p: ProviderInfo): boolean =>
+  canPick(p) && p.kind !== 'cloud-streaming';
+
+/** A picker option for transcribing saved audio. */
+export const savedPickLabel = (p: ProviderInfo): string =>
+  p.kind === 'cloud-streaming' ? `${providerName(p.id)}, live speech only` : pickLabel(p);
+
 /** Name a provider only if the picker was used, so the server default applies. */
 export function startBody(pick: string | null): { stt_provider?: string } {
   return pick ? { stt_provider: pick } : {};

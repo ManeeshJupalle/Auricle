@@ -119,6 +119,28 @@ pub enum WsEvent {
         at_ms: u64,
         audio_kept: bool,
     },
+    /// A saved meeting is being transcribed again from its retained audio.
+    /// `total_ms` is the length of its tracks added together.
+    RetranscribeStarted {
+        session: String,
+        stt_provider: String,
+        total_ms: u64,
+    },
+    /// How much of that audio has been read, about once a second (lossy lane).
+    RetranscribeProgress {
+        session: String,
+        done_ms: u64,
+        total_ms: u64,
+    },
+    /// The run is over. `outcome` is "replaced" when the new transcript took
+    /// the old one's place (`lines` of it), and otherwise "stopped" or
+    /// "failed", with the old transcript as it was and `message` saying why.
+    RetranscribeFinished {
+        session: String,
+        outcome: &'static str,
+        message: Option<String>,
+        lines: usize,
+    },
     Error {
         session: String,
         message: String,

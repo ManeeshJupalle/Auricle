@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use auricle_core::{ChannelId, Error, Result};
-use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 
 /// Versioned migrations; `PRAGMA user_version` tracks the applied count.
@@ -210,6 +210,41 @@ pub struct EgressEntry<'a> {
     pub kind: &'a str,
     pub items: Option<i64>,
     pub detail: Option<&'a str>,
+}
+
+/// A session's meta once its transcript has been transcribed again. Why the
+/// old transcription stopped, and what it shed, are no longer true of the
+/// lines on record. What capture lost still is: that audio was never saved.
+/// `bleed_finals` is the new transcript's count, and `retranscribed` says
+/// when this happened.
+fn meta_after_replace(
+    mut meta: serde_json::Value,
+    bleed_finals: u64,
+    at: i64,
+) -> serde_json::Value {
+    let Some(fields) = meta.as_object_mut() else {
+        return meta;
+    };
+    fields.remove("transcription_stopped");
+    let was = fields.remove("dropped").unwrap_or_default();
+    let mut dropped = serde_json::Map::new();
+    for channel in ["mic", "loopback"] {
+        let capture_ms = was[channel]["capture_ms"].as_u64().unwrap_or(0);
+        if capture_ms > 0 {
+            dropped.insert(
+                channel.to_string(),
+                serde_json::json!({ "capture_ms": capture_ms, "stt_chunks": 0, "stt_finals": 0 }),
+            );
+        }
+    }
+    if bleed_finals > 0 {
+        dropped.insert("bleed_finals".to_string(), bleed_finals.into());
+    }
+    if !dropped.is_empty() {
+        fields.insert("dropped".to_string(), dropped.into());
+    }
+    fields.insert("retranscribed".to_string(), serde_json::json!({ "at": at }));
+    meta
 }
 
 pub fn channel_code(channel: ChannelId) -> u8 {
@@ -745,6 +780,71 @@ impl Store {
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(db_err)?;
         Ok(rows)
+    }
+
+    /// Put `segments` in place of a session's transcript, as one change: a
+    /// reader sees the old transcript or the new one, never part of each.
+    /// The session's record of what the old transcript lost goes with it (see
+    /// [`meta_after_replace`]). Returns false, and writes nothing, when the
+    /// session is gone.
+    ///
+    /// Waits on the write connection, so call it off the async runtime.
+    pub fn replace_transcript(
+        &self,
+        id: &str,
+        provider: &str,
+        segments: &[SegmentRow],
+        bleed_finals: u64,
+        at: i64,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(db_err)?;
+        // Read and written back under the write lock, so no other writer of
+        // the meta can land in between.
+        let meta = tx
+            .query_row("SELECT meta FROM sessions WHERE id = ?1", [id], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+            .map_err(db_err)?;
+        let Some(meta) = meta else {
+            return Ok(false);
+        };
+        let meta = meta_after_replace(
+            serde_json::from_str(&meta).unwrap_or_default(),
+            bleed_finals,
+            at,
+        );
+        tx.execute(
+            "UPDATE sessions SET stt_provider = ?2, meta = ?3 WHERE id = ?1",
+            rusqlite::params![id, provider, meta.to_string()],
+        )
+        .map_err(db_err)?;
+        tx.execute("DELETE FROM segments WHERE session_id = ?1", [id])
+            .map_err(db_err)?;
+        {
+            let mut insert = tx
+                .prepare(
+                    "INSERT INTO segments(session_id, channel, speaker, t_start_ms, t_end_ms, text, provider)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )
+                .map_err(db_err)?;
+            for s in segments {
+                insert
+                    .execute(rusqlite::params![
+                        id,
+                        s.channel,
+                        s.speaker,
+                        s.t_start_ms,
+                        s.t_end_ms,
+                        s.text,
+                        s.provider
+                    ])
+                    .map_err(db_err)?;
+            }
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(true)
     }
 
     /// Persist a summary and return its id. Summarizing is a long LLM call
@@ -1621,6 +1721,73 @@ mod tests {
             "open waited on the write lock"
         );
         daemon.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn replacing_a_transcript_touches_only_that_session() {
+        let path = temp_db("replace");
+        let store = Store::open(&path).unwrap();
+        for id in ["again", "other"] {
+            store
+                .create_session(id, "t", 100, "old", &serde_json::json!({ "audio": {} }))
+                .unwrap();
+            store
+                .insert_segment(id, ChannelId::Mic, "You", 0, 900, "old line", "old")
+                .unwrap();
+        }
+        let new = |text: &str, t_start_ms| SegmentRow {
+            channel: 1,
+            speaker: "Them".to_string(),
+            t_start_ms,
+            t_end_ms: t_start_ms + 900,
+            text: text.to_string(),
+            provider: "new".to_string(),
+        };
+        let lines = [new("first", 0), new("second", 1_000)];
+
+        assert!(store
+            .replace_transcript("again", "new", &lines, 2, 500)
+            .unwrap());
+
+        let texts = |id: &str| -> Vec<String> {
+            let segments = store.get_segments(id).unwrap();
+            segments.into_iter().map(|s| s.text).collect()
+        };
+        assert_eq!(texts("again"), ["first", "second"]);
+        assert_eq!(texts("other"), ["old line"]);
+        let again = store.get_session("again").unwrap().unwrap();
+        assert_eq!(again.stt_provider, "new");
+        assert_eq!(
+            again.meta,
+            serde_json::json!({
+                "audio": {},
+                "dropped": { "bleed_finals": 2 },
+                "retranscribed": { "at": 500 },
+            })
+        );
+        assert_eq!(
+            store.get_session("other").unwrap().unwrap().stt_provider,
+            "old"
+        );
+    }
+
+    #[test]
+    fn a_transcript_for_a_session_that_is_gone_is_not_written() {
+        let path = temp_db("replace-gone");
+        let store = Store::open(&path).unwrap();
+        let line = SegmentRow {
+            channel: 0,
+            speaker: "You".to_string(),
+            t_start_ms: 0,
+            t_end_ms: 900,
+            text: "orphan".to_string(),
+            provider: "new".to_string(),
+        };
+
+        assert!(!store
+            .replace_transcript("gone", "new", &[line], 0, 500)
+            .unwrap());
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM segments"), 0);
     }
 
     #[test]

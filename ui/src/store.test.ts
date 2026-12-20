@@ -29,7 +29,12 @@ const finalEv = (channel: string, tStart: number, tEnd: number, text: string): W
 
 beforeEach(() => {
   useAuricle.getState().resetLive();
-  useAuricle.setState({ engineState: 'idle', activeSession: null });
+  useAuricle.setState({
+    engineState: 'idle',
+    activeSession: null,
+    retranscribing: null,
+    retranscribed: null,
+  });
 });
 
 describe('partial → final transitions', () => {
@@ -326,6 +331,7 @@ describe('reconnect resync', () => {
     version: '0',
     state: active ? 'recording' : 'idle',
     active_session: active,
+    retranscribing: null,
   });
   const detail = (transcript: SegmentInfo[] = []): SessionDetail => ({
     id: 's7',
@@ -359,6 +365,21 @@ describe('reconnect resync', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it('a reload while a saved meeting is transcribed again still shows the run', async () => {
+    vi.spyOn(api, 'health').mockResolvedValue({
+      ...health(null),
+      retranscribing: { session: 's3', done_ms: 60_000, total_ms: 240_000 },
+    });
+
+    await resync();
+
+    expect(useAuricle.getState().retranscribing).toEqual({
+      session: 's3',
+      doneMs: 60_000,
+      totalMs: 240_000,
+    });
   });
 
   it('F5 while recording restores the title, provider, and start time', async () => {
@@ -491,6 +512,64 @@ describe('reconnect resync', () => {
 
     expect(useAuricle.getState().deviceLost).toBeNull();
     expect(useAuricle.getState().lastError).toBeNull();
+  });
+});
+
+describe('transcribing a saved meeting again', () => {
+  const finished = (outcome: 'replaced' | 'stopped' | 'failed', message: string | null): WsEvent => ({
+    type: 'retranscribe_finished',
+    session: 's3',
+    outcome,
+    message,
+    lines: outcome === 'replaced' ? 42 : 0,
+  });
+
+  it('follows a run from its start to the new transcript', () => {
+    const v0 = useAuricle.getState().sessionsVersion;
+    apply({ type: 'retranscribe_started', session: 's3', stt_provider: 'whisper-local', total_ms: 240_000 });
+    expect(useAuricle.getState().retranscribing).toEqual({ session: 's3', doneMs: 0, totalMs: 240_000 });
+    expect(liveStatus(useAuricle.getState())).toContain('Transcribing a saved meeting again.');
+
+    apply({ type: 'retranscribe_progress', session: 's3', done_ms: 120_000, total_ms: 240_000 });
+    expect(useAuricle.getState().retranscribing?.doneMs).toBe(120_000);
+
+    apply(finished('replaced', null));
+    const s = useAuricle.getState();
+    expect(s.retranscribing).toBeNull();
+    expect(s.retranscribed).toMatchObject({ session: 's3', outcome: 'replaced', lines: 42 });
+    // Whoever has the meeting open rereads it.
+    expect(s.sessionsVersion).toBe(v0 + 1);
+    expect(liveStatus(s)).toContain('replaced the old one');
+  });
+
+  it('a late progress report cannot bring a finished run back', () => {
+    apply({ type: 'retranscribe_started', session: 's3', stt_provider: 'whisper-local', total_ms: 1_000 });
+    apply(finished('stopped', null));
+    apply({ type: 'retranscribe_progress', session: 's3', done_ms: 900, total_ms: 1_000 });
+
+    expect(useAuricle.getState().retranscribing).toBeNull();
+  });
+
+  it('a run that never got going leaves no result behind, only its download notice cleared', () => {
+    apply({ type: 'model_download_started', session: 's3', model: 'small.en', size_mb: 466 });
+    expect(useAuricle.getState().notice).not.toBeNull();
+
+    // The caller of the start hears why; nobody else knew of it.
+    apply(finished('failed', 'the download failed'));
+
+    const s = useAuricle.getState();
+    expect(s.retranscribed).toBeNull();
+    expect(s.notice).toBeNull();
+    expect(s.download).toBeNull();
+  });
+
+  it('a new run clears the last one\'s result', () => {
+    apply({ type: 'retranscribe_started', session: 's3', stt_provider: 'whisper-local', total_ms: 1_000 });
+    apply(finished('failed', 'piece 2 could not be transcribed'));
+    expect(useAuricle.getState().retranscribed?.outcome).toBe('failed');
+
+    apply({ type: 'retranscribe_started', session: 's4', stt_provider: 'whisper-local', total_ms: 1_000 });
+    expect(useAuricle.getState().retranscribed).toBeNull();
   });
 });
 
