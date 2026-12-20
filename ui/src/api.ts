@@ -87,6 +87,18 @@ export const api = {
 
   providers: () => fetch('/api/v1/providers').then((r) => json<ProvidersResponse>(r)),
 
+  // The devices stay open while the body is being read, so aborting `signal`
+  // is what closes them.
+  soundCheck: (body: { mic_device: string; loopback_device: string }, signal: AbortSignal) =>
+    fetch('/api/v1/sound-check', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal,
+    })
+      .then(check)
+      .then((r) => r.body as ReadableStream<Uint8Array>),
+
   summarize: (id: string, body: { template: string; provider: string }) =>
     fetch(`/api/v1/sessions/${encodeURIComponent(id)}/summarize`, {
       method: 'POST',

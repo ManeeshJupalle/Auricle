@@ -21,6 +21,7 @@ mod polish;
 mod redact;
 mod retention;
 mod ring;
+mod soundcheck;
 mod store;
 mod title;
 mod ws;

@@ -2334,6 +2334,31 @@ div.summary-head {
   font-weight: 400;
 }
 
+.sound-check,
+.sound-check-sides {
+  display: grid;
+  gap: 10px;
+}
+
+.sound-check .vu-label {
+  flex: none;
+  width: 48px;
+}
+
+.sound-check .vu-track {
+  flex: none;
+  width: 120px;
+}
+
+.sound-check-said {
+  color: var(--ink-2);
+}
+
+.sound-check-said.heard {
+  color: var(--ink);
+  font-weight: 500;
+}
+
 .choice-cards {
   display: grid;
   gap: 10px;

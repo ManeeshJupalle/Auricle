@@ -115,6 +115,33 @@ $ curl http://127.0.0.1:4820/api/v1/devices
 `kind: "loopback"` entries are output devices captured via WASAPI loopback
 (system audio). Loopback devices deliver samples only while audio plays.
 
+## POST /api/v1/sound-check
+
+How loud the microphone and the system audio are right now, as server-sent
+events. Setup uses it to show that the chosen devices are heard. Samples are
+measured and dropped: nothing is kept, transcribed or sent anywhere, there is
+no session, and nothing appears on `/ws/live`.
+
+```
+$ curl -N -X POST http://127.0.0.1:4820/api/v1/sound-check -H "Content-Type: application/json" -d '{"mic_device": "default", "loopback_device": "default"}'
+data: {"loopback":{"device":"Speakers (Realtek(R) Audio)"},"mic":{"device":"Microphone (Realtek(R) Audio)"},"type":"opened"}
+
+data: {"loopback":0.0,"mic":0.0042,"type":"levels"}
+```
+
+The body is optional, and so is each device in it: one left out is the one a
+recording would open, from the saved settings or else the config file. The
+first event says what opened. A device that won't open gets
+`{"error": "..."}` in place of `{"device": "..."}`; unlike the start of a
+recording, the check does not fall back to the default device, because it is
+there to show which choice works. `levels` events follow about ten times a
+second with each side's RMS, the scale of the `vu` event: `null` for a side
+that didn't open, and `0` while a loopback device has nothing playing.
+
+The devices are open only while the response is being read. Closing the
+connection closes them, and the stream ends by itself after 60 seconds. A check
+can run during a recording or a dictation.
+
 ## GET /api/v1/providers
 
 ```

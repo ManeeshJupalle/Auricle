@@ -131,6 +131,7 @@ async fn token_mode_guards_every_route_that_holds_data() {
         "/api/v1/ask",
         "/api/v1/shutdown",
         "/api/v1/backup",
+        "/api/v1/sound-check",
         "/mcp",
     ] {
         let resp = client.post(format!("{base}{path}")).send().await.unwrap();
@@ -423,7 +424,11 @@ async fn rest_refuses_another_page_on_this_machine() {
         "http://127.0.0.1:8080",
         "http://[::1]:5173",
     ] {
-        for path in ["/api/v1/shutdown", "/api/v1/sessions/s1/stop"] {
+        for path in [
+            "/api/v1/shutdown",
+            "/api/v1/sessions/s1/stop",
+            "/api/v1/sound-check",
+        ] {
             let resp = client
                 .post(format!("{base}{path}"))
                 .header("origin", origin)

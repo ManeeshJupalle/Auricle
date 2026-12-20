@@ -186,7 +186,8 @@ copilot in one app, transcribed locally by default, with the source open.
 from the [latest release](https://github.com/ManeeshJupalle/Auricle/releases/latest).
 It installs per-user (no admin prompt) and bundles everything: the engine, the
 dashboard, and the copilot overlay. Launching it opens the dashboard in its own
-window, and a first-run setup picks your audio devices, fully-local or cloud
+window, and a first-run setup picks your audio devices (**Check sound** shows
+that each one is heard, and records nothing), fully-local or cloud
 transcription, and any cloud keys; all of it can be changed later under
 **Settings**. The home screen shows which providers are ready, the copilot
 hotkeys, and whether anything has left your machine. Then press **Start

@@ -82,6 +82,7 @@ fn router(
     Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/devices", get(devices))
+        .route("/api/v1/sound-check", post(crate::soundcheck::sound_check))
         .route("/api/v1/providers", get(providers))
         .route("/api/v1/sessions", post(start_session).get(list_sessions))
         .route(

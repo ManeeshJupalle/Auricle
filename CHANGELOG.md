@@ -31,6 +31,12 @@
   text in memory, never on disk, until the next dictation.
 - **A crash notice says the recording ended.** "The engine stopped
   unexpectedly" now adds that it ended your recording, when one was running.
+- **Setup can check your sound.** Nothing showed whether Auricle could hear
+  the microphone or the computer until a real meeting came out empty. The
+  device step of setup now has **Check sound**: a meter for each side, which
+  says when it has heard you and your computer, or why a device wouldn't
+  open. It listens for at most a minute, only while that step is open, and
+  records nothing.
 - **Windows can name the engine.** `auricle.exe` carried no version details.
   Its Properties now show "Auricle engine", the product and the version, as
   the app's already did.

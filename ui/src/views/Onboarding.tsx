@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api';
 import { SecretField } from '../components/SecretField';
+import { SoundCheck } from '../components/SoundCheck';
 import { TwoVoices } from '../components/TwoVoices';
 import type { DeviceInfo, ProvidersResponse } from '../types';
 
@@ -155,6 +156,7 @@ export function Onboarding({ onDone }: { onDone: () => void }) {
               </select>
             </label>
             <p>Them stays quiet while nothing is playing. That is normal.</p>
+            <SoundCheck mic={mic} loopback={loop} />
             <div className="onboarding-nav">
               <button className="btn subtle" onClick={back}>
                 Back
