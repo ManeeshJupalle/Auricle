@@ -2,6 +2,7 @@
 import { authFetch as fetch, withToken } from './auth';
 import type {
   AskInfo,
+  ChatGptStatus,
   DeviceInfo,
   DiagnosticsInfo,
   EgressLedger,
@@ -92,6 +93,21 @@ export const api = {
     fetch(`/api/v1/llm/${encodeURIComponent(provider)}/models`)
       .then((r) => json<{ models: string[] }>(r))
       .then((b) => b.models),
+
+  // Sign in with ChatGPT. The engine opens the sign-in page in the default
+  // browser and finishes the sign-in when the browser comes back to it.
+  chatgpt: () => fetch('/api/v1/llm/chatgpt').then((r) => json<ChatGptStatus>(r)),
+  chatgptSignIn: () =>
+    fetch('/api/v1/llm/chatgpt/sign-in', { method: 'POST' }).then((r) => json<{ url: string }>(r)),
+  chatgptSignOut: () =>
+    fetch('/api/v1/llm/chatgpt/sign-out', { method: 'POST' }).then((r) =>
+      json<{ signed_in: boolean; revoked: boolean }>(r),
+    ),
+  // The models the signed-in plan offers, with the names ChatGPT shows.
+  chatgptModels: () =>
+    fetch('/api/v1/llm/chatgpt/models').then((r) =>
+      json<{ models: string[]; labels: Record<string, string> }>(r),
+    ),
 
   // The devices stay open while the body is being read, so aborting `signal`
   // is what closes them.

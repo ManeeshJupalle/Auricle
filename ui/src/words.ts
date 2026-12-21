@@ -9,6 +9,7 @@ const PROVIDER_NAMES: Record<string, string> = {
   groq: 'Groq',
   'openai-compat': 'OpenAI-compatible',
   ollama: 'Ollama',
+  chatgpt: 'ChatGPT',
 };
 
 /**
@@ -96,6 +97,7 @@ const PROVIDER_PLACES: Record<string, 'local' | 'cloud'> = {
   'groq-whisper': 'cloud',
   groq: 'cloud',
   'openai-compat': 'cloud',
+  chatgpt: 'cloud',
 };
 
 export const providerPlace = (id: string): 'local' | 'cloud' | undefined => PROVIDER_PLACES[id];

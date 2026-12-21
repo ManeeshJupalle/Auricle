@@ -549,7 +549,8 @@ and `null` for an unloaded model and every other provider) and
 ## GET /api/v1/llm/{provider}/models
 
 The models a cloud LLM provider offers the stored key, for the dashboard's
-model picker. `{provider}` is `groq`, the only one with a list. The daemon asks
+model picker. `{provider}` is `groq`, or `chatgpt` (see
+[ChatGPT sign-in](#chatgpt-sign-in-apiv1llmchatgpt)). For Groq the daemon asks
 Groq's `GET /models` each time, waiting up to 10 seconds, and returns the ids of
 the models that can write a summary, sorted: active ones that take and give
 text, have a context of at least 8,192 tokens (one summary call carries about
@@ -564,10 +565,68 @@ $ curl http://127.0.0.1:4820/api/v1/llm/groq/models
 
 Save a pick as the `groq_model` [setting](#get--put-apiv1settings). The
 request to Groq carries the key and no user data, so it writes no
-[egress](#get-apiv1egress) row. Errors: `404` any other provider, `409` no
+[egress](#get-apiv1egress) row. Errors: `404` a provider with no list, `409` no
 Groq key in the environment or the credential store (Groq is not asked), `502`
 when Groq refuses the key, doesn't answer, or sends something that isn't a
 model list.
+
+## ChatGPT sign-in: /api/v1/llm/chatgpt
+
+The `chatgpt` LLM provider uses the user's own ChatGPT plan instead of a key,
+through OpenAI's [Sign in with ChatGPT](https://developers.openai.com/siwc)
+for open-source apps (OAuth with PKCE, a callback on `127.0.0.1`). Requests go
+to the Responses API (`POST {base_url}/responses`, always streamed, with
+`store: false`) and count against the plan's usage, which the user can see and
+cap at `https://chatgpt.com/settings/usage`. Plus and Pro plans can be used
+this way; a Free plan is refused when the sign-in's code is exchanged.
+
+**`POST /api/v1/llm/chatgpt/sign-in`** starts a sign-in and answers `202`
+at once with `{"url": …}`, OpenAI's sign-in page. The daemon opens it in the
+default browser unless the body is `{"open_browser": false}`, and listens on
+`http://127.0.0.1:<free port>/auth/callback` for the browser to come back, for
+up to 10 minutes. A sign-in already in progress is replaced. The browser lands
+on a one-line page saying how it went.
+
+**`GET /api/v1/llm/chatgpt`** says where things stand:
+
+```
+{"signed_in":true,"email":"user@example.com","model":"gpt-6.2-sol","signing_in":false,
+ "sign_in_url":null,"error":null,"manage_usage_url":"https://chatgpt.com/settings/usage"}
+```
+
+`model` is the one in use (`[llm.chatgpt].model`, or the `chatgpt_model`
+setting). While a sign-in is in progress `signing_in` is true and
+`sign_in_url` is its page; `error` is how the last one failed, in words, until
+the next starts.
+
+**`POST /api/v1/llm/chatgpt/sign-out`** clears the sign-in here and asks
+OpenAI to revoke it: `{"signed_in":false,"revoked":true}`, with `revoked`
+false when OpenAI didn't confirm (the sign-in is cleared here either way).
+
+**`GET /api/v1/llm/chatgpt/models`** lists the models the plan offers, from
+OpenAI's `GET /models`, those it marks to list, in its order, with the names
+ChatGPT shows. `409` when not signed in, `502` when OpenAI doesn't answer or the
+sign-in has ended. Real captured exchange (a Plus plan, 2026-12-20; trimmed to
+three of its nine models):
+
+```
+$ curl http://127.0.0.1:4820/api/v1/llm/chatgpt/models
+{"models":["gpt-6.3-astra","gpt-6.2-astra","gpt-6.2-sol",…],
+ "labels":{"gpt-6.3-astra":"GPT-6.3-Astra","gpt-6.2-astra":"GPT-6.2-Astra","gpt-6.2-sol":"GPT-6.2-Sol",…}}
+```
+
+The default `[llm.chatgpt].model` is `gpt-6.2-sol`, the one that list called
+its fast everyday model.
+
+What is kept: the credential store entry named in
+`[llm.chatgpt].credential_name` (`AURICLE_CHATGPT_SIGN_IN`) holds this
+install's host ID for good, and while signed in the client ID OpenAI issued,
+the account's email, and the refresh token, which rotates on every renewal.
+The hour-long access token is in memory only. The client ID is forgotten on
+sign-out and when a sign-in fails, because OpenAI ties it to the workspace of
+the account that registered it. Renewals and the model list carry no user
+data and have no [egress](#get-apiv1egress) row; every summary, title, ask,
+and polish does, as `chatgpt` to `api.openai.com`.
 
 ## GET / PUT /api/v1/settings
 
@@ -590,6 +649,8 @@ start; `mcp_enabled` applies at once, and `retention_days` at the next sweep:
 | `retain_raw_audio` | bool | `[audio].retain_raw_audio` |
 | `ollama_model` | string | `[llm.ollama].model` (summaries/titles) |
 | `groq_model` | string | `[llm.groq].model` — the Groq model for summaries, titles, asks, and dictation polish; the dashboard offers the ids from [`GET /llm/groq/models`](#get-apiv1llmprovidermodels) |
+| `chatgpt_model` | string | `[llm.chatgpt].model` — the ChatGPT model for summaries, titles, asks, and dictation polish; the dashboard offers the slugs from [`GET /llm/chatgpt/models`](#get-apiv1llmprovidermodels), and saves the first one the plan lists when nothing is set |
+| `chatgpt_notice_seen` | bool | none — set by the dashboard once its "You're using your ChatGPT plan" notice is dismissed |
 | `llm_provider` | string | `[llm].provider` — default for summaries and post-stop auto-titles |
 | `redact_pii` | bool | none — when true, transcript text is scrubbed of PII/secrets before it is persisted, shown, or sent to an LLM (read at session start). Text only: a cloud STT provider receives the raw audio first, retained WAVs are not redacted, and a value split across two chunks can't match |
 | `mcp_enabled` | bool | none — when true, serves `/mcp` (read per request; see [POST /mcp](#post-mcp--model-context-protocol)) |

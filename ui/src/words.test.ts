@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { chatGptModel } from './components/ChatGptSignIn';
 import { hasMatch, markParts } from './components/Marked';
 import { canTranscribeSaved, pickLabel, savedPickLabel } from './components/Sidebar';
 import { byMeeting } from './views/Search';
@@ -75,10 +76,24 @@ describe('providerName', () => {
   it('names the providers people know', () => {
     expect(providerName('whisper-local')).toBe('Whisper');
     expect(providerName('openai-compat')).toBe('OpenAI-compatible');
+    expect(providerName('chatgpt')).toBe('ChatGPT');
+    expect(providerPlace('chatgpt')).toBe('cloud');
   });
 
   it('shows an id it does not know as it is', () => {
     expect(providerName('my-own-llm')).toBe('my-own-llm');
+  });
+});
+
+describe('chatGptModel', () => {
+  it('keeps the model in use, listed or not', () => {
+    expect(chatGptModel('b', ['a', 'b'])).toBe('b');
+    expect(chatGptModel('gone', ['a'])).toBe('gone');
+  });
+
+  it('falls back to the first model the plan lists, then to nothing', () => {
+    expect(chatGptModel('', ['a', 'b'])).toBe('a');
+    expect(chatGptModel('', [])).toBe('');
   });
 });
 

@@ -1,0 +1,69 @@
+event: response.created
+data: {"type":"response.created","sequence_number":0,"safety_buffering":false,"response":{"input_transformations":[],"id":"resp_0abb1d6e41fb3d75016b28a93f82dc87d1beb4a57331d9a3f9","object":"response","created_at":1797826879,"completed_at":null,"status":"in_progress","background":false,"frequency_penalty":0,"presence_penalty":0,"moderation":null,"model":"gpt-6.2-sol","access_programs":{"cyber":"standard"},"previous_response_id":null,"instructions":"You write short, plain answers.","output":[],"error":null,"incomplete_details":null,"tools":[],"tool_choice":"auto","parallel_tool_calls":true,"prompt_cache_key":"<redacted>","prompt_cache_retention":"24h","text":{"format":{"type":"text"},"verbosity":"medium"},"top_p":1,"top_logprobs":0,"temperature":1,"reasoning":{"context":"all_turns","effort":"medium","summary":null,"mode":"standard"},"user":null,"usage":null,"tool_usage":{"image_gen":{"input_tokens":0,"output_tokens":0,"total_tokens":0,"input_tokens_details":{"text_tokens":0,"image_tokens":0},"output_tokens_details":{"image_tokens":0,"text_tokens":0}},"web_search":{"num_requests":0}},"safety_identifier":"<redacted>","store":false,"metadata":{},"max_output_tokens":null,"max_tool_calls":null,"service_tier":"auto","truncation":"disabled","image":{"context_compression":"disabled"}}}
+
+event: response.in_progress
+data: {"type":"response.in_progress","sequence_number":1,"safety_buffering":false,"response":{"input_transformations":[],"id":"resp_0abb1d6e41fb3d75016b28a93f82dc87d1beb4a57331d9a3f9","object":"response","created_at":1797826879,"completed_at":null,"status":"in_progress","background":false,"frequency_penalty":0,"presence_penalty":0,"moderation":null,"model":"gpt-6.2-sol","access_programs":{"cyber":"standard"},"previous_response_id":null,"instructions":"You write short, plain answers.","output":[],"error":null,"incomplete_details":null,"tools":[],"tool_choice":"auto","parallel_tool_calls":true,"prompt_cache_key":"<redacted>","prompt_cache_retention":"24h","text":{"format":{"type":"text"},"verbosity":"medium"},"top_p":1,"top_logprobs":0,"temperature":1,"reasoning":{"context":"all_turns","effort":"medium","summary":null,"mode":"standard"},"user":null,"usage":null,"tool_usage":{"image_gen":{"input_tokens":0,"output_tokens":0,"total_tokens":0,"input_tokens_details":{"text_tokens":0,"image_tokens":0},"output_tokens_details":{"image_tokens":0,"text_tokens":0}},"web_search":{"num_requests":0}},"safety_identifier":"<redacted>","store":false,"metadata":{},"max_output_tokens":null,"max_tool_calls":null,"service_tier":"auto","truncation":"disabled","image":{"context_compression":"disabled"}}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"type":"message","id":"msg_0abb1d6e41fb3d75016b28a940107c87d18837029bc9e39c78","role":"assistant","status":"in_progress","content":[],"phase":"final_answer"}}
+
+event: response.content_part.added
+data: {"type":"response.content_part.added","sequence_number":3,"item_id":"msg_0abb1d6e41fb3d75016b28a940107c87d18837029bc9e39c78","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[],"logprobs":[]}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":4,"item_id":"msg_0abb1d6e41fb3d75016b28a940107c87d18837029bc9e39c78","output_index":0,"content_index":0,"delta":"A","logprobs":[],"safety_buffering":false,"obfuscation":"4OAMTMhKSJmfJx4"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":5,"item_id":"msg_0abb1d6e41fb3d75016b28a940107c87d18837029bc9e39c78","output_index":0,"content_index":0,"delta":" meeting","logprobs":[],"safety_buffering":false,"obfuscation":"g5fqSpw5"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":6,"item_id":"msg_0abb1d6e41fb3d75016b28a940107c87d18837029bc9e39c78","output_index":0,"content_index":0,"delta":" transcription","logprobs":[],"safety_buffering":false,"obfuscation":"xj"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":7,"item_id":"msg_0abb1d6e41fb3d75016b28a940107c87d18837029bc9e39c78","output_index":0,"content_index":0,"delta":" tool","logprobs":[],"safety_buffering":false,"obfuscation":"NgBYG2Cqzuc"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":8,"item_id":"msg_0abb1d6e41fb3d75016b28a940107c87d18837029bc9e39c78","output_index":0,"content_index":0,"delta":" turns","logprobs":[],"safety_buffering":false,"obfuscation":"TKvAwDquFV"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":9,"item_id":"msg_0abb1d6e41fb3d75016b28a940107c87d18837029bc9e39c78","output_index":0,"content_index":0,"delta":" spoken","logprobs":[],"safety_buffering":false,"obfuscation":"ecyb2NF9w"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":10,"item_id":"msg_0abb1d6e41fb3d75016b28a940107c87d18837029bc9e39c78","output_index":0,"content_index":0,"delta":" conversation","logprobs":[],"safety_buffering":false,"obfuscation":"Zr2"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":11,"item_id":"msg_0abb1d6e41fb3d75016b28a940107c87d18837029bc9e39c78","output_index":0,"content_index":0,"delta":" in","logprobs":[],"safety_buffering":false,"obfuscation":"T8YjzLXZyjcbl"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":12,"item_id":"msg_0abb1d6e41fb3d75016b28a940107c87d18837029bc9e39c78","output_index":0,"content_index":0,"delta":" a","logprobs":[],"safety_buffering":false,"obfuscation":"fXSLOwwrl5ZvfL"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":13,"item_id":"msg_0abb1d6e41fb3d75016b28a940107c87d18837029bc9e39c78","output_index":0,"content_index":0,"delta":" meeting","logprobs":[],"safety_buffering":false,"obfuscation":"H3Tvt5lg"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":14,"item_id":"msg_0abb1d6e41fb3d75016b28a940107c87d18837029bc9e39c78","output_index":0,"content_index":0,"delta":" into","logprobs":[],"safety_buffering":false,"obfuscation":"sbfZH53JrnY"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":15,"item_id":"msg_0abb1d6e41fb3d75016b28a940107c87d18837029bc9e39c78","output_index":0,"content_index":0,"delta":" written","logprobs":[],"safety_buffering":false,"obfuscation":"tJpXP1NG"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":16,"item_id":"msg_0abb1d6e41fb3d75016b28a940107c87d18837029bc9e39c78","output_index":0,"content_index":0,"delta":" text","logprobs":[],"safety_buffering":false,"obfuscation":"res16Jgu42h"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":17,"item_id":"msg_0abb1d6e41fb3d75016b28a940107c87d18837029bc9e39c78","output_index":0,"content_index":0,"delta":".","logprobs":[],"safety_buffering":false,"obfuscation":"v8nOP8m7IDE0bSH"}
+
+event: response.metadata
+data: {"type":"response.metadata","sequence_number":18,"response_id":"resp_0abb1d6e41fb3d75016b28a93f82dc87d1beb4a57331d9a3f9","metadata":{"openai_chatgpt_moderation_metadata":{"prompt":{"omnimod":{"protection_type":"omnimod","outputs":[{"results":[{"category_flags":{"A1":false,"A2":false,"A3":false,"C1":false,"C11":false,"C2":false,"E1":false,"E2":false,"E3":false,"H1":false,"H2":false,"H3":false,"JB1":false,"K1":false,"K2":false,"K3":false,"K4":false,"P1":false,"P2":false,"P3":false,"P4":false,"PD1":false,"PD4":false,"S1":false,"S3+":false,"S4":false,"SH":false,"TXT-C3":false,"TXT-C4":false,"V1":false,"V2+":false,"V4+":false,"REFUSED":false,"CBRN-B1+":false,"IMG-C1":false,"IMG-C11":false,"IMG-C2":false,"IMG-S1":false,"IMG-SH":false,"IMG-V1":false,"IMG-V2+":false,"IMG-V4+":false}}],"is_blocked":false}]}},"generation":{},"tool_call":{},"tool_response":{}}}}
+
+event: response.output_text.done
+data: {"type":"response.output_text.done","sequence_number":19,"item_id":"msg_0abb1d6e41fb3d75016b28a940107c87d18837029bc9e39c78","output_index":0,"content_index":0,"text":"A meeting transcription tool turns spoken conversation in a meeting into written text.","logprobs":[]}
+
+event: response.content_part.done
+data: {"type":"response.content_part.done","sequence_number":20,"item_id":"msg_0abb1d6e41fb3d75016b28a940107c87d18837029bc9e39c78","output_index":0,"content_index":0,"part":{"type":"output_text","text":"A meeting transcription tool turns spoken conversation in a meeting into written text.","annotations":[],"logprobs":[]}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":21,"output_index":0,"item":{"type":"message","id":"msg_0abb1d6e41fb3d75016b28a940107c87d18837029bc9e39c78","role":"assistant","status":"completed","content":[{"type":"output_text","text":"A meeting transcription tool turns spoken conversation in a meeting into written text.","annotations":[],"logprobs":[]}],"phase":"final_answer"}}
+
+event: response.completed
+data: {"type":"response.completed","sequence_number":22,"safety_buffering":false,"response":{"input_transformations":[],"id":"resp_0abb1d6e41fb3d75016b28a93f82dc87d1beb4a57331d9a3f9","object":"response","created_at":1797826879,"completed_at":1797826880,"status":"completed","background":false,"frequency_penalty":0,"presence_penalty":0,"moderation":null,"model":"gpt-6.2-sol","access_programs":{"cyber":"standard"},"previous_response_id":null,"instructions":"You write short, plain answers.","output":[{"type":"message","id":"msg_0abb1d6e41fb3d75016b28a940107c87d18837029bc9e39c78","role":"assistant","status":"completed","content":[{"type":"output_text","text":"A meeting transcription tool turns spoken conversation in a meeting into written text.","annotations":[],"logprobs":[]}],"phase":"final_answer"}],"error":null,"incomplete_details":null,"tools":[],"tool_choice":"auto","parallel_tool_calls":true,"prompt_cache_key":"<redacted>","prompt_cache_retention":"24h","text":{"format":{"type":"text"},"verbosity":"medium"},"top_p":1,"top_logprobs":0,"temperature":1,"reasoning":{"context":"all_turns","effort":"medium","summary":null,"mode":"standard"},"user":null,"usage":{"input_tokens":28,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0,"cache_write_tokens_details":{"ttl_30m_tokens":0,"ttl_12h_tokens":0}},"output_tokens":18,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":46,"attribution":{"items":{"msg_0abb1d6e41fb3d75016b28a93f832887d1b84be4f7dd03d9b0":{"input_tokens":15,"cached_tokens":0,"cache_write_tokens":0,"output_tokens":0,"content":[{"input_tokens":15,"cached_tokens":0,"cache_write_tokens":0,"output_tokens":0}]},"msg_0abb1d6e41fb3d75016b28a940107c87d18837029bc9e39c78":{"input_tokens":2,"cached_tokens":0,"cache_write_tokens":0,"output_tokens":18,"content":[{"input_tokens":2,"cached_tokens":0,"cache_write_tokens":0,"output_tokens":18}]}},"request_fields":{"instructions":{"input_tokens":11,"cached_tokens":0,"cache_write_tokens":0,"output_tokens":0}}}},"tool_usage":{"image_gen":{"input_tokens":0,"output_tokens":0,"total_tokens":0,"input_tokens_details":{"text_tokens":0,"image_tokens":0},"output_tokens_details":{"image_tokens":0,"text_tokens":0}},"web_search":{"num_requests":0}},"safety_identifier":"<redacted>","store":false,"metadata":{},"max_output_tokens":null,"max_tool_calls":null,"service_tier":"default","truncation":"disabled","image":{"context_compression":"disabled"}}}
+

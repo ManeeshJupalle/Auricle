@@ -1,10 +1,13 @@
 //! LLM summarization: one OpenAI-compatible chat client covers Ollama,
-//! Groq, and any compatible endpoint (configurable base_url). Response
-//! types are derived from real captured payloads in `fixtures/llm/`
-//! (see docs/PHASE6A_REPORT.md).
+//! Groq, and any compatible endpoint (configurable base_url), and the
+//! Responses API client covers the user's own ChatGPT plan. Response types
+//! are derived from real captured payloads in `fixtures/llm/` (see
+//! docs/PHASE6A_REPORT.md).
 
 mod chat;
+mod chatgpt;
 mod mapreduce;
+mod responses;
 mod stream;
 mod templates;
 
@@ -15,7 +18,12 @@ use async_trait::async_trait;
 use auricle_core::{Config, Error, Result};
 
 pub use chat::{OpenAiChatProvider, TRUNCATION_NOTICE};
+pub use chatgpt::{
+    begin_sign_in, chatgpt_account, chatgpt_models, finish_sign_in, sign_out, SignIn,
+    CALLBACK_PATH, MANAGE_USAGE_URL,
+};
 pub use mapreduce::{chunk_by_lines, estimate_tokens, summarize, MAP_REDUCE_TOKEN_THRESHOLD};
+pub use responses::ChatGptProvider;
 pub use stream::{parse_stream_frame, FrameOut, SseParser, TokenUsage, DONE_SENTINEL};
 pub use templates::{
     list_templates, load_template, TemplateInfo, DEFAULT_TEMPLATES, DICTATION_POLISH,
@@ -71,7 +79,7 @@ pub struct LlmProviderStatus {
 }
 
 pub fn llm_provider_ids() -> &'static [&'static str] {
-    &["ollama", "groq", "openai-compat"]
+    &["ollama", "groq", "openai-compat", "chatgpt"]
 }
 
 /// How long the Ollama check may take. A running Ollama answers in a few
@@ -300,7 +308,29 @@ pub fn llm_provider_statuses(cfg: &Config) -> Vec<LlmProviderStatus> {
             detail: openai.1,
             gpu_percent: None,
         },
+        chatgpt_status(&cfg.llm.chatgpt),
     ]
+}
+
+/// ChatGPT is ready once signed in with a model to ask. From the credential
+/// store only: whether the plan still answers shows on the first request.
+fn chatgpt_status(cfg: &auricle_core::ChatGptConfig) -> LlmProviderStatus {
+    let (ready, detail) = match chatgpt_account(cfg) {
+        None => (false, "not signed in to ChatGPT".to_string()),
+        Some(_) if cfg.model.trim().is_empty() => (
+            false,
+            "signed in to ChatGPT; no model picked yet".to_string(),
+        ),
+        Some(email) if email.is_empty() => (true, "signed in to ChatGPT".to_string()),
+        Some(email) => (true, format!("signed in to ChatGPT as {email}")),
+    };
+    LlmProviderStatus {
+        id: "chatgpt",
+        model: cfg.model.clone(),
+        ready,
+        detail,
+        gpu_percent: None,
+    }
 }
 
 /// Construct a provider by id. Keys are read from the env var named in
@@ -342,6 +372,18 @@ pub fn create_llm_provider(id: &str, cfg: &Config) -> Result<Arc<dyn LlmProvider
                 &cfg.llm.openai_compat.model,
                 Some(key),
             )))
+        }
+        "chatgpt" => {
+            let chatgpt = &cfg.llm.chatgpt;
+            if chatgpt_account(chatgpt).is_none() {
+                return Err(Error::Config(chatgpt::signed_out_message()));
+            }
+            if chatgpt.model.trim().is_empty() {
+                return Err(Error::Config(
+                    "no ChatGPT model is picked yet. Pick one under Settings".to_string(),
+                ));
+            }
+            Ok(Arc::new(ChatGptProvider::new(chatgpt)))
         }
         other => Err(Error::Config(format!(
             "unknown llm provider \"{other}\" (available: {})",

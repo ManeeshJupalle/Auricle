@@ -13,7 +13,7 @@ pub const STT_PROVIDER_IDS: &[&str] =
     &["whisper-local", "deepgram", "groq-whisper", "openai-compat"];
 
 /// Values `[llm].provider` and `[copilot].provider` accept.
-pub const LLM_PROVIDER_IDS: &[&str] = &["ollama", "groq", "openai-compat"];
+pub const LLM_PROVIDER_IDS: &[&str] = &["ollama", "groq", "openai-compat", "chatgpt"];
 
 /// The `[audio]` section of `auricle.toml`.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -152,17 +152,19 @@ impl Default for OpenAiCompatConfig {
 }
 
 /// The `[llm]` section: default LLM provider for summaries and
-/// per-provider settings. One OpenAI-compatible client covers all of them
-/// (configurable base_url); keys via env only.
+/// per-provider settings. One OpenAI-compatible client covers Ollama, Groq
+/// and any compatible endpoint (configurable base_url); keys via env only.
+/// ChatGPT is the user's own ChatGPT plan, signed in from Settings.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct LlmConfig {
-    /// Default provider id: "ollama", "groq", "openai-compat".
+    /// Default provider id: "ollama", "groq", "openai-compat", "chatgpt".
     pub provider: String,
     pub ollama: OllamaConfig,
     pub groq: GroqLlmConfig,
     #[serde(rename = "openai-compat")]
     pub openai_compat: OpenAiLlmConfig,
+    pub chatgpt: ChatGptConfig,
 }
 
 impl Default for LlmConfig {
@@ -172,6 +174,37 @@ impl Default for LlmConfig {
             ollama: OllamaConfig::default(),
             groq: GroqLlmConfig::default(),
             openai_compat: OpenAiLlmConfig::default(),
+            chatgpt: ChatGptConfig::default(),
+        }
+    }
+}
+
+/// `[llm.chatgpt]`: the user's ChatGPT plan, through OpenAI's Sign in with
+/// ChatGPT. There is no key: the sign-in is kept in the OS credential store
+/// under `credential_name`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ChatGptConfig {
+    /// Where sign-in, token refresh and sign-out go.
+    pub auth_url: String,
+    /// Where the models are listed and asked.
+    pub base_url: String,
+    /// The model's slug, as `GET {base_url}/models` lists it. The default is
+    /// the one that plan's list called its fast everyday model when captured
+    /// (`fixtures/llm/chatgpt_models.json`). Empty means none: the dashboard
+    /// then saves the first one the plan lists.
+    pub model: String,
+    /// The credential-store entry that holds the sign-in.
+    pub credential_name: String,
+}
+
+impl Default for ChatGptConfig {
+    fn default() -> Self {
+        ChatGptConfig {
+            auth_url: "https://auth.openai.com".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            model: "gpt-6.2-sol".to_string(),
+            credential_name: "AURICLE_CHATGPT_SIGN_IN".to_string(),
         }
     }
 }
@@ -449,6 +482,9 @@ impl Config {
             ),
             http_url("llm.openai-compat.base_url", &llm.openai_compat.base_url),
             not_empty("llm.openai-compat.model", &llm.openai_compat.model),
+            http_url("llm.chatgpt.auth_url", &llm.chatgpt.auth_url),
+            http_url("llm.chatgpt.base_url", &llm.chatgpt.base_url),
+            not_empty("llm.chatgpt.credential_name", &llm.chatgpt.credential_name),
             (self.copilot.transcript_window_min == 0)
                 .then(|| "copilot.transcript_window_min = 0 gives asks no transcript".to_string()),
             self.copilot
@@ -758,6 +794,11 @@ model = "m"
 api_key_env = "E"
 base_url = "https://example.test/v1"
 model = "m"
+[llm.chatgpt]
+auth_url = "https://auth.example.test"
+base_url = "https://example.test/v1"
+model = "m"
+credential_name = "F"
 
 [copilot]
 transcript_window_min = 5

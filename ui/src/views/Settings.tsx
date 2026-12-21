@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api';
+import { ChatGptSignIn } from '../components/ChatGptSignIn';
 import { SecretField } from '../components/SecretField';
 import { canPick, firstUseNote } from '../components/Sidebar';
 import { useAuricle } from '../store';
@@ -118,8 +119,8 @@ export function Settings() {
         const key = Object.keys(patch)[0];
         setSaved(key ?? null);
         setTimeout(() => setSaved(null), 1500);
-        // Whether Ollama is ready depends on both of these.
-        if ('llm_provider' in patch || 'ollama_model' in patch) {
+        // Whether Ollama or ChatGPT is ready depends on these.
+        if ('llm_provider' in patch || 'ollama_model' in patch || 'chatgpt_model' in patch) {
           api
             .providers()
             .then((p) => setLlm(p.llm))
@@ -325,9 +326,18 @@ export function Settings() {
             <option value="ollama">Ollama on this machine</option>
             <option value="groq">Groq in the cloud</option>
             <option value="openai-compat">OpenAI-compatible in the cloud</option>
+            <option value="chatgpt">ChatGPT, with your plan</option>
           </select>
           {saved === 'llm_provider' && <span className="saved">Saved</span>}
         </label>
+        {str('llm_provider', 'ollama') === 'chatgpt' && (
+          <ChatGptSignIn
+            settings={settings}
+            saved={saved}
+            save={save}
+            onChanged={reloadProviders}
+          />
+        )}
         <label>
           <span>Ollama model</span>
           <input

@@ -39,6 +39,8 @@ pub struct AppState {
     /// Fired once `POST /shutdown` has stopped the active session. `serve`
     /// exits on it; a router built without `serve` has nothing listening.
     shutdown: Arc<Notify>,
+    /// The ChatGPT sign-in in progress, if any.
+    pub(crate) chatgpt: Arc<crate::chatgpt::SignInStatus>,
 }
 
 /// Build the router. Exposed for the integration tests, which bind an
@@ -79,6 +81,7 @@ fn router(
         ring,
         answers,
         shutdown,
+        chatgpt: Arc::default(),
     };
     Router::new()
         .route("/api/v1/health", get(health))
@@ -86,6 +89,12 @@ fn router(
         .route("/api/v1/sound-check", post(crate::soundcheck::sound_check))
         .route("/api/v1/providers", get(providers))
         .route("/api/v1/llm/{provider}/models", get(llm_models))
+        .route("/api/v1/llm/chatgpt", get(crate::chatgpt::status))
+        .route("/api/v1/llm/chatgpt/sign-in", post(crate::chatgpt::sign_in))
+        .route(
+            "/api/v1/llm/chatgpt/sign-out",
+            post(crate::chatgpt::sign_out),
+        )
         .route("/api/v1/sessions", post(start_session).get(list_sessions))
         .route(
             "/api/v1/sessions/{id}",
@@ -646,6 +655,9 @@ pub(crate) fn overlay_llm_settings(cfg: &mut Config, store: &Store) {
         if let Some(m) = settings.get("groq_model").and_then(|v| v.as_str()) {
             cfg.llm.groq.model = m.to_string();
         }
+        if let Some(m) = settings.get("chatgpt_model").and_then(|v| v.as_str()) {
+            cfg.llm.chatgpt.model = m.to_string();
+        }
         if let Some(p) = settings.get("llm_provider").and_then(|v| v.as_str()) {
             cfg.llm.provider = p.to_string();
         }
@@ -703,10 +715,31 @@ async fn providers(State(state): State<AppState>) -> Json<serde_json::Value> {
 }
 
 /// GET /api/v1/llm/{provider}/models — the models a cloud LLM provider
-/// offers the stored key, for the Settings picker. Groq only. The provider is
-/// asked each time; the request carries the key and no user data, so it has
-/// no ledger row.
+/// offers the stored key or sign-in, for the Settings picker: Groq and
+/// ChatGPT. The provider is asked each time; the request carries the key or
+/// token and no user data, so it has no ledger row.
 async fn llm_models(State(state): State<AppState>, Path(provider): Path<String>) -> Response {
+    if provider == "chatgpt" {
+        let chatgpt = &state.engine.config().llm.chatgpt;
+        if auricle_llm::chatgpt_account(chatgpt).is_none() {
+            return conflict("Auricle isn't signed in to ChatGPT");
+        }
+        return match auricle_llm::chatgpt_models(chatgpt).await {
+            Ok(models) => {
+                let labels: serde_json::Map<String, serde_json::Value> = models
+                    .iter()
+                    .map(|(slug, name)| (slug.clone(), json!(name)))
+                    .collect();
+                let models: Vec<&String> = models.iter().map(|(slug, _)| slug).collect();
+                Json(json!({"models": models, "labels": labels})).into_response()
+            }
+            Err(e) => (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": e.to_string()})),
+            )
+                .into_response(),
+        };
+    }
     if provider != "groq" {
         return (
             StatusCode::NOT_FOUND,

@@ -159,6 +159,19 @@ export interface LlmProviderInfo {
   gpu_percent?: number | null;
 }
 
+/** GET /api/v1/llm/chatgpt: the ChatGPT sign-in, and one in progress. */
+export interface ChatGptStatus {
+  signed_in: boolean;
+  email: string | null;
+  model: string;
+  signing_in: boolean;
+  /** While signing in: the page the browser was sent to. */
+  sign_in_url: string | null;
+  /** How the last sign-in failed, until the next one starts. */
+  error: string | null;
+  manage_usage_url: string;
+}
+
 export interface TemplateInfo {
   name: string;
   overridden: boolean;

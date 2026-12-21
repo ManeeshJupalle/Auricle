@@ -9,6 +9,7 @@
 mod api;
 mod ask;
 mod assemble;
+mod chatgpt;
 mod diagnostics;
 mod egress;
 mod engine;

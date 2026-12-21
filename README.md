@@ -203,7 +203,11 @@ copilot's answers need an LLM: on the fully-local path that is
 (`ollama pull llama3.1`, or name another under **Settings**). Setup and the
 home screen say when Ollama isn't there or lacks the model. With a Groq key
 stored, **Settings** lists the Groq models that key can use for the same work,
-and you pick one.
+and you pick one. Or, with no key at all, set **Summaries and titles** to
+**ChatGPT, with your plan** and press **Continue with ChatGPT**: you sign in
+with your ChatGPT account in your browser, and that work counts against your
+plan's usage instead of a paid API key. Plus and Pro plans can be used this
+way; a Free plan can't.
 
 > **First install:** the installer isn't code-signed yet, so SmartScreen says
 > "Windows protected your PC". Click **More info → Run anyway**. After that,
@@ -371,6 +375,18 @@ privacy-default rules come from the architecture doc.
   goes through the clipboard, marked so Windows keeps it out of clipboard
   history (Win+V) and cloud clipboard sync. Polish is off by default; turned on
   with a cloud LLM, the text is sent there, with a ledger row first.
+- **Your ChatGPT plan, without your password.** **Continue with ChatGPT** uses
+  OpenAI's [Sign in with ChatGPT](https://developers.openai.com/siwc) for
+  open-source apps: you approve Auricle on OpenAI's own page, in your browser,
+  and Auricle never sees your password. It keeps the sign-in (a refresh token,
+  the account's email, and the IDs OpenAI issued this install) in Windows
+  Credential Manager, and the hour-long access token in memory only. Requests go
+  to `api.openai.com` with `store: false`, each with its ledger row, and count
+  against your plan's usage, which you can see and cap at
+  [chatgpt.com/settings/usage](https://chatgpt.com/settings/usage). OpenAI's
+  pages for this route don't say how long OpenAI keeps the requests or whether
+  it trains on them, so read its terms before sending it a meeting. **Sign
+  out** asks OpenAI to end the sign-in and clears it here.
 - **You decide how long it stays.** Settings → Your data can delete meetings
   after N days, with their transcripts, summaries, and audio, and kept asks
   made between meetings after the same N days. Off by default,
@@ -499,7 +515,7 @@ in-memory rolling window, no database reads; only the meeting's own lines
 while one is recording), and streams an
 LLM answer as SSE, mirrored on the same WebSocket the
 dashboard holds. Follow-ups see your earlier asks from in-memory history.
-Ollama, Groq, or any OpenAI-compatible endpoint:
+Ollama, Groq, your ChatGPT plan, or any OpenAI-compatible endpoint:
 
 ```
 curl -N -X POST http://127.0.0.1:4820/api/v1/ask \
@@ -654,6 +670,8 @@ the first signed release on:
 **Is it really free?** Yes. Auricle is MIT-licensed, with no account and no
 paid tier. If you choose a cloud provider (Deepgram, Groq, or another
 OpenAI-compatible service), you use your own key and that provider bills you.
+Signed in with ChatGPT, summaries, titles, and answers use your ChatGPT plan's
+usage limits instead, with no extra bill.
 
 **Does anyone on the call know I'm transcribing?** No bot joins, so nothing
 announces it. Tell people you're transcribing; the rules on recording
@@ -673,7 +691,10 @@ Face the first time it needs one (SHA-256 verified). Anything else goes out
 only if you pick a cloud provider, and the daemon's ledger records it. With a
 Groq key stored, opening **Settings** also asks Groq which models the key can
 use; that request carries the key and nothing of yours, so it has no ledger
-row.
+row. Signed in with ChatGPT, the engine renews the sign-in with
+`auth.openai.com` about once an hour while it is in use, and opening
+**Settings** asks OpenAI which models your plan offers; neither carries
+anything of yours but the sign-in.
 
 **Where is my data?** Under `%LOCALAPPDATA%\auricle`: the SQLite database,
 retained audio if you turned it on, backups, the config files, and the

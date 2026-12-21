@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- **Use your ChatGPT plan instead of an API key.** Summaries, titles,
+  Copilot answers, and dictation polish needed Ollama on this machine or a
+  paid key. Now **Settings → Summaries and titles** has **ChatGPT, with your
+  plan**: press **Continue with ChatGPT**, sign in with your ChatGPT account
+  in your browser, approve Auricle, and that work counts against your plan's
+  usage. It uses OpenAI's Sign in with ChatGPT for open-source apps, so
+  Auricle never sees your password. Plus and Pro plans can be used this way;
+  a Free plan can't. Settings shows the account, a **Manage usage** link to
+  ChatGPT's usage page, the models your plan offers, and **Sign out**, which
+  asks OpenAI to end the sign-in. The sign-in is kept in Windows Credential
+  Manager, and every request has its row on the Privacy page. Also in the
+  API: `GET /api/v1/llm/chatgpt`, `POST /api/v1/llm/chatgpt/sign-in` and
+  `/sign-out`, and `GET /api/v1/llm/chatgpt/models`.
+
 ## 0.5.8 — 2026-12-20
 
 - **Settings lets you pick the Groq model.** With your own Groq key, every

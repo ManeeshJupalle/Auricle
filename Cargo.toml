@@ -71,6 +71,10 @@ voice_activity_detector = "0.2.1"
 # `stream` exposes bytes_stream() for SSE chat streaming (auricle-llm).
 reqwest = { version = "0.12", features = ["multipart", "json", "stream"] }
 sha2 = "0.11"
+# Sign in with ChatGPT (auricle-llm): the PKCE verifier and state come from
+# the OS random source, and are sent base64url-encoded, as are a JWT's parts.
+getrandom = "0.3"
+base64 = "0.22"
 # Optimization-barrier-protected constant-time comparison for the bearer
 # token (a hand-rolled fold can be legalized into an early-exit compare).
 subtle = "2"

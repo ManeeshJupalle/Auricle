@@ -2726,6 +2726,31 @@ div.summary-head {
   margin-left: 0;
 }
 
+/* Sign in with ChatGPT: under the controls, where a setting's note goes. */
+.settings .panel > .chatgpt-account {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  margin: 0 0 10px 206px;
+}
+
+.settings .panel > .chatgpt-notice {
+  margin: 0 0 14px 206px;
+  padding: 12px 14px;
+  border: 1px solid var(--hair);
+  border-radius: 10px;
+}
+
+.chatgpt-notice p {
+  margin: 4px 0 10px;
+  line-height: 1.35;
+}
+
+.settings .panel > .chatgpt-status {
+  margin: 0 0 10px 206px;
+}
+
 /* ---------- privacy ledger ---------- */
 
 /* Pages that hang off the rule without a tape: the search results and the
@@ -3220,7 +3245,10 @@ button.hit:hover {
     grid-column: 1 / -1;
   }
 
-  .settings .panel > .note {
+  .settings .panel > .note,
+  .settings .panel > .chatgpt-account,
+  .settings .panel > .chatgpt-notice,
+  .settings .panel > .chatgpt-status {
     margin-left: 0;
   }
 

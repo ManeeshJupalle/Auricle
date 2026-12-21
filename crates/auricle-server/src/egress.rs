@@ -55,6 +55,7 @@ pub(crate) fn llm_egress(id: &str, cfg: &Config) -> (&'static str, Option<String
         "ollama" => classify(host_of(&cfg.llm.ollama.base_url)),
         "groq" => classify(host_of(&cfg.llm.groq.base_url)),
         "openai-compat" => classify(host_of(&cfg.llm.openai_compat.base_url)),
+        "chatgpt" => classify(host_of(&cfg.llm.chatgpt.base_url)),
         _ => ("local", None),
     }
 }
@@ -161,6 +162,10 @@ mod tests {
         assert_eq!(llm_egress("ollama", &cfg).0, "local");
         // Groq/OpenAI default to real hosts.
         assert_eq!(llm_egress("groq", &cfg).0, "cloud");
+        assert_eq!(
+            llm_egress("chatgpt", &cfg),
+            ("cloud", Some("api.openai.com".to_string()))
+        );
         assert_eq!(stt_egress("deepgram", &cfg).0, "cloud");
         // whisper-local never touches the network.
         assert_eq!(stt_egress("whisper-local", &cfg), ("local", None));
