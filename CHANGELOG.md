@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.9 — 2026-12-20
 
 - **Use your ChatGPT plan instead of an API key.** Summaries, titles,
   Copilot answers, and dictation polish needed Ollama on this machine or a

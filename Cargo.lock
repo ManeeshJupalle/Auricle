@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "auricle-capture"
-version = "0.5.8"
+version = "0.5.9"
 dependencies = [
  "auricle-core",
  "cpal",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "auricle-cli"
-version = "0.5.8"
+version = "0.5.9"
 dependencies = [
  "async-trait",
  "auricle-capture",
@@ -181,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "auricle-core"
-version = "0.5.8"
+version = "0.5.9"
 dependencies = [
  "keyring",
  "serde",
@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "auricle-latency-bench"
-version = "0.5.8"
+version = "0.5.9"
 dependencies = [
  "auricle-core",
  "auricle-pipeline",
@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "auricle-llm"
-version = "0.5.8"
+version = "0.5.9"
 dependencies = [
  "async-trait",
  "auricle-core",
@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "auricle-pipeline"
-version = "0.5.8"
+version = "0.5.9"
 dependencies = [
  "auricle-core",
  "hound",
@@ -228,7 +228,7 @@ dependencies = [
 
 [[package]]
 name = "auricle-server"
-version = "0.5.8"
+version = "0.5.9"
 dependencies = [
  "async-trait",
  "auricle-capture",
@@ -261,7 +261,7 @@ dependencies = [
 
 [[package]]
 name = "auricle-stt"
-version = "0.5.8"
+version = "0.5.9"
 dependencies = [
  "async-trait",
  "auricle-core",
@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "auricle-vision"
-version = "0.5.8"
+version = "0.5.9"
 dependencies = [
  "serde",
  "windows 0.101.0",
