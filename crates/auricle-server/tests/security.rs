@@ -111,6 +111,7 @@ async fn token_mode_guards_every_route_that_holds_data() {
         "/api/v1/health",
         "/api/v1/devices",
         "/api/v1/providers",
+        "/api/v1/llm/groq/models",
         "/api/v1/sessions",
         "/api/v1/sessions/s1",
         "/api/v1/sessions/s1/export",

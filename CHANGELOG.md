@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- **Settings lets you pick the Groq model.** With your own Groq key, every
+  summary, title, and answer used one model unless you edited `model` under
+  `[llm.groq]` in `auricle.toml`. Settings now has a **Groq model** list,
+  shown once a Groq key is stored. The engine asks Groq which models your key
+  can use, and leaves out the ones that can't write a summary: speech,
+  transcription and moderation models, and any with a context under 8,192
+  tokens. The request carries your key and nothing else. The pick is kept as
+  the `groq_model` setting, and the list is also at
+  `GET /api/v1/llm/groq/models`.
+
 ## 0.5.7 — 2026-12-20
 
 - **A refused cloud key no longer loses the meeting quietly.** When

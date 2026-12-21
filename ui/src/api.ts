@@ -87,6 +87,12 @@ export const api = {
 
   providers: () => fetch('/api/v1/providers').then((r) => json<ProvidersResponse>(r)),
 
+  // The engine asks the provider itself, with the stored key.
+  llmModels: (provider: string) =>
+    fetch(`/api/v1/llm/${encodeURIComponent(provider)}/models`)
+      .then((r) => json<{ models: string[] }>(r))
+      .then((b) => b.models),
+
   // The devices stay open while the body is being read, so aborting `signal`
   // is what closes them.
   soundCheck: (body: { mic_device: string; loopback_device: string }, signal: AbortSignal) =>

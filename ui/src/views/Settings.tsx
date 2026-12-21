@@ -31,6 +31,11 @@ export function Settings() {
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [llm, setLlm] = useState<LlmProviderInfo[]>([]);
+  // What Groq offers the stored key, and why if it wouldn't say.
+  const [groqModels, setGroqModels] = useState<string[]>([]);
+  const [groqModelsError, setGroqModelsError] = useState<string | null>(null);
+  // Counts key changes, so a replaced key asks Groq again.
+  const [keysChanged, setKeysChanged] = useState(0);
   const [settings, setSettings] = useState<SettingsMap>({});
   const [saved, setSaved] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -54,6 +59,7 @@ export function Settings() {
   // Re-read provider/LLM readiness after a key is stored or removed.
   const reloadProviders = () => {
     settingsChanged();
+    setKeysChanged((n) => n + 1);
     api
       .providers()
       .then((p) => {
@@ -68,6 +74,18 @@ export function Settings() {
   // "ready" when any provider that uses it reports a key present.
   const sttReady = (id: string) => providers.find((p) => p.id === id)?.ready ?? false;
   const llmReady = (id: string) => llm.find((p) => p.id === id)?.ready ?? false;
+  // Groq is asked for its models only once there is a key to ask with.
+  const groqReady = llmReady('groq');
+  useEffect(() => {
+    if (!groqReady) return;
+    api.llmModels('groq').then(
+      (models) => {
+        setGroqModels(models);
+        setGroqModelsError(null);
+      },
+      (e: Error) => setGroqModelsError(e.message),
+    );
+  }, [groqReady, keysChanged]);
   // What to install, when summaries are set to Ollama and it isn't there.
   const ollamaMissing = llm.find((p) => p.id === 'ollama' && p.default && !p.ready)?.detail;
   // Where it runs the model, while summaries are set to Ollama and it has
@@ -113,6 +131,11 @@ export function Settings() {
 
   const str = (key: string, fallback = 'default'): string =>
     typeof settings[key] === 'string' ? (settings[key] as string) : fallback;
+
+  // The Groq model in use: the one picked here, else the engine's own. It is
+  // always among the choices, listed by Groq or not.
+  const groqModel = str('groq_model', llm.find((p) => p.id === 'groq')?.model ?? '');
+  const groqChoices = groqModels.includes(groqModel) ? groqModels : [groqModel, ...groqModels];
 
   const retentionDays = typeof settings.retention_days === 'number' ? settings.retention_days : 0;
 
@@ -319,6 +342,27 @@ export function Settings() {
         </label>
         {ollamaMissing && <p className="note">{ollamaMissing}.</p>}
         {ollamaRunsOn && <p className="note">{ollamaRunsOn}</p>}
+        {groqReady && (
+          <>
+            <label>
+              <span>Groq model</span>
+              <select value={groqModel} onChange={(e) => save({ groq_model: e.target.value })}>
+                {groqChoices.map((id) => (
+                  <option key={id} value={id}>
+                    {id}
+                  </option>
+                ))}
+              </select>
+              {saved === 'groq_model' && <span className="saved">Saved</span>}
+            </label>
+            <p className="note">
+              {groqModelsError
+                ? `Only the model in use is listed: ${groqModelsError}`
+                : 'The list comes from Groq, asked with your key. This model writes the ' +
+                  'summaries, titles, and answers that Groq is used for.'}
+            </p>
+          </>
+        )}
         <label className="toggle">
           <input
             type="checkbox"

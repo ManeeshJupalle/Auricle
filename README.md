@@ -201,7 +201,9 @@ Transcription and dictation work as installed. Summaries, auto-titles, and the
 copilot's answers need an LLM: on the fully-local path that is
 [Ollama](https://ollama.com), which you install yourself and then give a model
 (`ollama pull llama3.1`, or name another under **Settings**). Setup and the
-home screen say when Ollama isn't there or lacks the model.
+home screen say when Ollama isn't there or lacks the model. With a Groq key
+stored, **Settings** lists the Groq models that key can use for the same work,
+and you pick one.
 
 > **First install:** the installer isn't code-signed yet, so SmartScreen says
 > "Windows protected your PC". Click **More info → Run anyway**. After that,
@@ -668,7 +670,10 @@ once the Whisper model has downloaded.
 **What does it connect to on its own?** The app checks GitHub Releases for an
 update when it launches, and the engine downloads a Whisper model from Hugging
 Face the first time it needs one (SHA-256 verified). Anything else goes out
-only if you pick a cloud provider, and the daemon's ledger records it.
+only if you pick a cloud provider, and the daemon's ledger records it. With a
+Groq key stored, opening **Settings** also asks Groq which models the key can
+use; that request carries the key and nothing of yours, so it has no ledger
+row.
 
 **Where is my data?** Under `%LOCALAPPDATA%\auricle`: the SQLite database,
 retained audio if you turned it on, backups, the config files, and the

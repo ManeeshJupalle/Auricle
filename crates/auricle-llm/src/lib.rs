@@ -190,6 +190,79 @@ pub async fn ollama_status(cfg: &Config) -> LlmProviderStatus {
     }
 }
 
+/// How long asking Groq for its models may take. Settings waits on it.
+const MODEL_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The least context a cloud model needs: one summary call carries up to
+/// [`MAP_REDUCE_TOKEN_THRESHOLD`] estimated tokens, which is sized for an 8k
+/// window.
+const MIN_CONTEXT_WINDOW: u64 = 8_192;
+
+/// The models Groq offers `api_key` for summaries and answers, by id, sorted,
+/// from its `GET {base}/models` (captured: `fixtures/llm/groq_models.json`).
+/// That list also carries speech, transcription and moderation models, and
+/// ones too small for a summary call. Kept: active, text in and text out, a
+/// context of at least [`MIN_CONTEXT_WINDOW`], and no "guard" in the id, as
+/// Groq lists its moderation models as text models too. A model listed
+/// without one of these fields is left out.
+pub async fn groq_chat_models(base_url: &str, api_key: &str) -> Result<Vec<String>> {
+    #[derive(serde::Deserialize)]
+    struct List {
+        data: Vec<Entry>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        id: String,
+        #[serde(default)]
+        active: bool,
+        #[serde(default)]
+        context_window: u64,
+        #[serde(default)]
+        input_modalities: Vec<String>,
+        #[serde(default)]
+        output_modalities: Vec<String>,
+    }
+    let base_url = base_url.trim_end_matches('/');
+    let failed = |why: String| Error::Config(format!("asking Groq for its models failed: {why}"));
+    let client = chat::client_builder(base_url)
+        .timeout(MODEL_LIST_TIMEOUT)
+        .build()
+        .map_err(|e| failed(e.to_string()))?;
+    let resp = client
+        .get(format!("{base_url}/models"))
+        .bearer_auth(api_key)
+        .send()
+        .await
+        .map_err(|e| failed(chat::http_error(&e)))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        let head: String = body.chars().take(300).collect();
+        return Err(failed(format!("HTTP {status}: {head}")));
+    }
+    let list: List = resp.json().await.map_err(|e| {
+        failed(format!(
+            "the list could not be read: {}",
+            chat::http_error(&e)
+        ))
+    })?;
+    let text = |modalities: &[String]| modalities.iter().any(|m| m == "text");
+    let mut ids: Vec<String> = list
+        .data
+        .into_iter()
+        .filter(|m| {
+            m.active
+                && m.context_window >= MIN_CONTEXT_WINDOW
+                && text(&m.input_modalities)
+                && text(&m.output_modalities)
+                && !m.id.contains("guard")
+        })
+        .map(|m| m.id)
+        .collect();
+    ids.sort();
+    Ok(ids)
+}
+
 /// Readiness without construction or network: key presence only. Ollama has
 /// no key, so it is always ready here; [`ollama_status`] asks it.
 pub fn llm_provider_statuses(cfg: &Config) -> Vec<LlmProviderStatus> {

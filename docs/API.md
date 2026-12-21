@@ -546,6 +546,29 @@ and `null` for an unloaded model and every other provider) and
 `standup`, `1on1`, plus any `*.md` the user drops into
 `%LOCALAPPDATA%\auricle\templates` — same-named files override built-ins).
 
+## GET /api/v1/llm/{provider}/models
+
+The models a cloud LLM provider offers the stored key, for the dashboard's
+model picker. `{provider}` is `groq`, the only one with a list. The daemon asks
+Groq's `GET /models` each time, waiting up to 10 seconds, and returns the ids of
+the models that can write a summary, sorted: active ones that take and give
+text, have a context of at least 8,192 tokens (one summary call carries about
+6k), and have no `guard` in the id, as Groq lists its moderation models as text
+models too. Real captured exchange (Groq, 2026-12-20, when its own list had
+twelve models):
+
+```
+$ curl http://127.0.0.1:4820/api/v1/llm/groq/models
+{"models":["openai/gpt-oss-120b","openai/gpt-oss-20b","qwen/qwen3.6-27b","qwen/qwen3.8-27b"]}
+```
+
+Save a pick as the `groq_model` [setting](#get--put-apiv1settings). The
+request to Groq carries the key and no user data, so it writes no
+[egress](#get-apiv1egress) row. Errors: `404` any other provider, `409` no
+Groq key in the environment or the credential store (Groq is not asked), `502`
+when Groq refuses the key, doesn't answer, or sends something that isn't a
+model list.
+
 ## GET / PUT /api/v1/settings
 
 Free-form key→JSON-value store. Recognized keys overlay the daemon's TOML
@@ -566,6 +589,7 @@ start; `mcp_enabled` applies at once, and `retention_days` at the next sweep:
 | `loopback_device` | string | `[audio].loopback_device` |
 | `retain_raw_audio` | bool | `[audio].retain_raw_audio` |
 | `ollama_model` | string | `[llm.ollama].model` (summaries/titles) |
+| `groq_model` | string | `[llm.groq].model` — the Groq model for summaries, titles, asks, and dictation polish; the dashboard offers the ids from [`GET /llm/groq/models`](#get-apiv1llmprovidermodels) |
 | `llm_provider` | string | `[llm].provider` — default for summaries and post-stop auto-titles |
 | `redact_pii` | bool | none — when true, transcript text is scrubbed of PII/secrets before it is persisted, shown, or sent to an LLM (read at session start). Text only: a cloud STT provider receives the raw audio first, retained WAVs are not redacted, and a value split across two chunks can't match |
 | `mcp_enabled` | bool | none — when true, serves `/mcp` (read per request; see [POST /mcp](#post-mcp--model-context-protocol)) |

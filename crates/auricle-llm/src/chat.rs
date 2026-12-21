@@ -178,7 +178,7 @@ pub(crate) fn ollama_model_missing(model: &str) -> String {
 
 /// A request error in words: reqwest's own text for a timeout is only "error
 /// sending request".
-fn http_error(e: &reqwest::Error) -> String {
+pub(crate) fn http_error(e: &reqwest::Error) -> String {
     if e.is_timeout() {
         "timed out waiting for the server".to_string()
     } else {

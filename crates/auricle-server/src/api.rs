@@ -85,6 +85,7 @@ fn router(
         .route("/api/v1/devices", get(devices))
         .route("/api/v1/sound-check", post(crate::soundcheck::sound_check))
         .route("/api/v1/providers", get(providers))
+        .route("/api/v1/llm/{provider}/models", get(llm_models))
         .route("/api/v1/sessions", post(start_session).get(list_sessions))
         .route(
             "/api/v1/sessions/{id}",
@@ -642,6 +643,9 @@ pub(crate) fn overlay_llm_settings(cfg: &mut Config, store: &Store) {
         if let Some(m) = settings.get("ollama_model").and_then(|v| v.as_str()) {
             cfg.llm.ollama.model = m.to_string();
         }
+        if let Some(m) = settings.get("groq_model").and_then(|v| v.as_str()) {
+            cfg.llm.groq.model = m.to_string();
+        }
         if let Some(p) = settings.get("llm_provider").and_then(|v| v.as_str()) {
             cfg.llm.provider = p.to_string();
         }
@@ -696,6 +700,35 @@ async fn providers(State(state): State<AppState>) -> Json<serde_json::Value> {
         .collect();
     let templates = auricle_llm::list_templates(&data_root.join("templates"));
     Json(json!({"providers": statuses, "llm": llm, "templates": templates}))
+}
+
+/// GET /api/v1/llm/{provider}/models — the models a cloud LLM provider
+/// offers the stored key, for the Settings picker. Groq only. The provider is
+/// asked each time; the request carries the key and no user data, so it has
+/// no ledger row.
+async fn llm_models(State(state): State<AppState>, Path(provider): Path<String>) -> Response {
+    if provider != "groq" {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": format!("no model list for llm provider \"{provider}\"")})),
+        )
+            .into_response();
+    }
+    let groq = &state.engine.config().llm.groq;
+    let Some(key) = auricle_core::secret_lookup(&groq.api_key_env) else {
+        return conflict(&format!(
+            "{} is not set (environment or credential store)",
+            groq.api_key_env
+        ));
+    };
+    match auricle_llm::groq_chat_models(&groq.base_url, &key).await {
+        Ok(models) => Json(json!({"models": models})).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
 }
 
 /// Map a public secret id to the config-declared name it is keyed under.
