@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.8 — 2026-12-20
 
 - **Settings lets you pick the Groq model.** With your own Groq key, every
   summary, title, and answer used one model unless you edited `model` under
