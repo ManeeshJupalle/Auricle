@@ -37,7 +37,7 @@
   <sub>A finished meeting. Every meeting in the dashboard images and demos below is made up.</sub>
 </p>
 
-> **What's in the download today.** The latest release is v0.5.6: meeting
+> **What's in the download today.** The latest release is v0.5.7: meeting
 > transcripts, summaries, search, and the copilot, plus dictation, the MCP
 > server, line-level search, and retention and backups, in the look these
 > screenshots show. The [changelog](CHANGELOG.md) lists everything above 0.4.0.

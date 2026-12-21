@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.7 — 2026-12-20
 
 - **A refused cloud key no longer loses the meeting quietly.** When
   Deepgram refused a key, the meeting ended as if you had stopped it, and the
