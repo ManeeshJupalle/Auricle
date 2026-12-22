@@ -3,7 +3,7 @@ use auricle_core::{AudioChunk, ChannelId, ChunkKind};
 use crate::{PipelineConfig, VadEvent};
 
 /// How far before the hard limit a final may end to land in a pause.
-const CUT_SEARCH_MS: u64 = 1_000;
+pub(crate) const CUT_SEARCH_MS: u64 = 1_000;
 
 /// Cuts speech spans into STT-sized chunks.
 ///

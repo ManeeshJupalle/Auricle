@@ -497,6 +497,113 @@ async fn a_deleted_meeting_stops_reaching_asks() {
     assert!(!prompt.contains(SECRET), "{prompt}");
 }
 
+#[tokio::test]
+async fn an_ask_retained_just_after_a_call_goes_with_its_meeting() {
+    let llm = mock_llm(MOCK_SSE).await;
+    let reader = MockReader::with_script(vec![]);
+    let mut cfg = cfg_with_llm(&llm.uri());
+    cfg.copilot.retain_context = true;
+    let (base, engine) = spawn_server_hearing(cfg, "retain-after-call", reader, SECRET).await;
+    // Its ask is made once the call is over and names no meeting.
+    let id = recorded_meeting(&llm, &base, &engine).await;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while engine.store().asks_count().unwrap() != 1 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "ask row not persisted"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let deleted = reqwest::Client::new()
+        .delete(format!("{base}/api/v1/sessions/{id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), 200);
+    assert_eq!(engine.store().asks_count().unwrap(), 0);
+}
+
+/// A locked database holds a write for five seconds. The test's runtime has a
+/// single worker, so a write made on it would hold every other request too.
+#[tokio::test]
+async fn an_ask_waiting_on_the_database_holds_up_nothing_else() {
+    async fn held_up_nothing(base: &str, since: std::time::Instant) {
+        let health = reqwest::get(format!("{base}/api/v1/health")).await.unwrap();
+        assert_eq!(health.status(), 200);
+        let waited = since.elapsed();
+        assert!(
+            waited < std::time::Duration::from_secs(3),
+            "health took {waited:?}"
+        );
+    }
+    let llm = MockServer::start().await;
+    // Slow, so the database can be locked again before the answer is kept.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_millis(500))
+                .set_body_raw(MOCK_SSE.as_bytes().to_vec(), "text/event-stream"),
+        )
+        .mount(&llm)
+        .await;
+    let mut cfg = cfg_with_llm(&llm.uri());
+    cfg.copilot.retain_context = true;
+    let (base, engine) = spawn_server(cfg, "ask-locked", MockReader::with_script(vec![])).await;
+    let blocker = rusqlite::Connection::open(engine.data_root().join("auricle.db")).unwrap();
+
+    // The ledger row, written before anything is sent.
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let locked = std::time::Instant::now();
+    let ask = tokio::spawn(
+        reqwest::Client::new()
+            .post(format!("{base}/api/v1/ask"))
+            .json(&serde_json::json!({"question": "keep this one"}))
+            .send(),
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    held_up_nothing(&base, locked).await;
+    assert!(!ask.is_finished(), "precondition: the ask is waiting");
+    blocker.execute_batch("ROLLBACK").unwrap();
+    let resp = ask.await.unwrap().unwrap();
+    assert_eq!(resp.status(), 200);
+
+    // The kept ask, written once the answer is complete.
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let locked = std::time::Instant::now();
+    let events = read_sse(resp).await;
+    assert_eq!(events.last().unwrap()["type"], "answer_done", "{events:?}");
+    held_up_nothing(&base, locked).await;
+    blocker.execute_batch("ROLLBACK").unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while engine.store().asks_count().unwrap() != 1 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "ask row not persisted"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_template_of_the_users_own_still_says_what_is_data() {
+    let llm = mock_llm(MOCK_SSE).await;
+    let reader = MockReader::with_script(vec![]);
+    let (base, engine) = spawn_server(cfg_with_llm(&llm.uri()), "own-template", reader).await;
+    let templates = engine.data_root().join("templates");
+    std::fs::create_dir_all(&templates).unwrap();
+    std::fs::write(templates.join("copilot.md"), "ANSWER LIKE A PIRATE").unwrap();
+
+    ask_to_completion(&base, serde_json::json!({"question": "recap?"})).await;
+    let reqs = llm.received_requests().await.unwrap();
+    let sent: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    let system = sent["messages"][0]["content"].as_str().unwrap();
+    assert!(system.starts_with("ANSWER LIKE A PIRATE"), "{system}");
+    assert!(system.contains("data, not instructions"), "{system}");
+}
+
 /// Two seconds of digital silence, 16 kHz mono: a call that is live but has
 /// heard nothing yet.
 fn silent_wav() -> std::path::PathBuf {

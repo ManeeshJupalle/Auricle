@@ -216,8 +216,7 @@ export function Home({
                     </>
                   ) : cloud === 0 ? (
                     <>
-                      Auricle sent nothing off this machine. Agents read your transcript {agent}{' '}
-                      {agent === 1 ? 'time' : 'times'}.
+                      Agents read your transcript {agent} {agent === 1 ? 'time' : 'times'}.
                     </>
                   ) : (
                     <>

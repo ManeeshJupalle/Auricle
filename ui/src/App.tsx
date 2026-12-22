@@ -33,6 +33,7 @@ export function App() {
   const [searchFailed, setSearchFailed] = useState(false);
   const conn = useAuricle((s) => s.conn);
   const activeSession = useAuricle((s) => s.activeSession);
+  const dictating = useAuricle((s) => s.dictating);
   const droppedPartials = useAuricle((s) => s.droppedPartials);
   const notice = useAuricle((s) => s.notice);
   const download = useAuricle((s) => s.download);
@@ -105,6 +106,10 @@ export function App() {
           {/* Home carries the notice as its headline; elsewhere it waits here. */}
           {notice && !onHome && (
             <span className="banner compact">{download ? downloadLine(download) : notice}</span>
+          )}
+          {/* The overlay's pill shows only a dictation its own hotkey started. */}
+          {dictating && (
+            <span className="banner compact">Dictation is using your microphone</span>
           )}
           {droppedPartials > 0 && (
             <span

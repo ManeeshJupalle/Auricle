@@ -6,7 +6,7 @@
 //! `GET /api/v1/llm/chatgpt` says where things stand.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{Query, State};
@@ -17,7 +17,7 @@ use axum::{Json, Router};
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::api::{internal, AppState};
+use crate::api::{internal, off_runtime, AppState};
 
 /// How long a sign-in waits for the browser to come back.
 const SIGN_IN_WAIT: Duration = Duration::from_secs(600);
@@ -95,6 +95,7 @@ pub(crate) async fn sign_in(
         Ok(a) => a,
         Err(e) => return internal(e.to_string()),
     };
+    let attempt = Arc::new(attempt);
     let url = attempt.url.clone();
     {
         // Held while spawning, so the task can't report before it is known.
@@ -123,19 +124,29 @@ pub(crate) async fn sign_in(
 }
 
 /// Serve the callback until it comes, finish the sign-in, show the outcome
-/// in the browser, and close.
+/// in the browser, and close. Any page the browser has open can reach the
+/// listener, so a request that doesn't belong to this attempt is turned away
+/// and changes nothing.
 async fn wait_for_browser(
     listener: tokio::net::TcpListener,
     cfg: &auricle_core::ChatGptConfig,
-    attempt: &auricle_llm::SignIn,
+    attempt: &Arc<auricle_llm::SignIn>,
 ) -> Result<(), String> {
     type Callback = (HashMap<String, String>, oneshot::Sender<String>);
     let (tx, mut rx) = mpsc::channel::<Callback>(1);
+    let expected = attempt.clone();
     let app = Router::new().route(
         auricle_llm::CALLBACK_PATH,
         get(move |Query(query): Query<HashMap<String, String>>| {
             let tx = tx.clone();
+            let ours = expected.is_answered_by(&query);
             async move {
+                if !ours {
+                    return Html(page_html(
+                        "This isn't the sign-in Auricle is waiting for. Go back to Auricle \
+                         and start it again.",
+                    ));
+                }
                 let (reply, page) = oneshot::channel();
                 if tx.try_send((query, reply)).is_err() {
                     return Html(page_html(
@@ -156,7 +167,12 @@ async fn wait_for_browser(
             })
             .await;
     });
-    let outcome = match tokio::time::timeout(SIGN_IN_WAIT, rx.recv()).await {
+    let first = tokio::time::timeout(SIGN_IN_WAIT, rx.recv()).await;
+    // A second callback, from a reload say, is told the sign-in is finished.
+    // Left in the channel it would wait for a page nobody sends, and the
+    // listener would never close.
+    drop(rx);
+    let outcome = match first {
         Ok(Some((query, reply))) => {
             let result = auricle_llm::finish_sign_in(cfg, attempt, &query)
                 .await
@@ -213,20 +229,30 @@ fn open_in_browser(url: &str) {
 }
 
 /// GET /api/v1/llm/chatgpt — the sign-in, and the attempt in progress.
-pub(crate) async fn status(State(state): State<AppState>) -> Json<serde_json::Value> {
+pub(crate) async fn status(State(state): State<AppState>) -> Response {
     let mut cfg = state.engine.config().clone();
-    crate::api::overlay_llm_settings(&mut cfg, &state.engine.store());
-    let account = auricle_llm::chatgpt_account(&cfg.llm.chatgpt);
+    let store = state.engine.store();
+    let read = off_runtime(move || {
+        crate::api::overlay_llm_settings(&mut cfg, &store);
+        Ok(cfg.llm.chatgpt)
+    })
+    .await;
+    let cfg = match read {
+        Ok(cfg) => cfg,
+        Err(e) => return internal(e.to_string()),
+    };
+    let account = auricle_llm::chatgpt_account(&cfg);
     let attempts = state.chatgpt.lock();
     Json(json!({
         "signed_in": account.is_some(),
         "email": account.filter(|e| !e.is_empty()),
-        "model": cfg.llm.chatgpt.model,
+        "model": cfg.model,
         "signing_in": attempts.running.is_some(),
         "sign_in_url": attempts.running.as_ref().map(|r| r.url.clone()),
         "error": attempts.error,
         "manage_usage_url": auricle_llm::MANAGE_USAGE_URL,
     }))
+    .into_response()
 }
 
 /// POST /api/v1/llm/chatgpt/sign-out — end the sign-in here and ask OpenAI

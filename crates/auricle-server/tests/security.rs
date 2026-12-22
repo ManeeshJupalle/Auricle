@@ -304,7 +304,106 @@ async fn shutdown_refuses_a_foreign_origin() {
     assert_eq!(resp.status(), 403);
 }
 
+/// Bearer mode is where it matters most: the token is in the audio's URL.
+#[tokio::test]
+async fn nothing_the_daemon_sends_is_kept_in_a_browsers_cache() {
+    let (base, engine) = spawn("no-store", Some(TOKEN)).await;
+    seed_retained_audio(&engine);
+    let client = reqwest::Client::new();
+
+    let audio = format!("/api/v1/sessions/s1/audio/mic?token={TOKEN}");
+    for (path, range, status) in [
+        ("/api/v1/sessions/s1", None, 200),
+        (audio.as_str(), None, 200),
+        (audio.as_str(), Some("bytes=0-1"), 206),
+        ("/", None, 200),
+    ] {
+        let mut req = client
+            .get(format!("{base}{path}"))
+            .header("authorization", format!("Bearer {TOKEN}"));
+        if let Some(range) = range {
+            req = req.header("range", range);
+        }
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status(), status, "{path}");
+        assert_eq!(resp.headers()["cache-control"], "no-store", "{path}");
+    }
+    let refused = client
+        .get(format!("{base}/api/v1/sessions"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 401);
+    assert_eq!(refused.headers()["cache-control"], "no-store");
+}
+
+/// A program that held the port for a moment can leave a service worker behind
+/// in the browser, and it would answer for the daemon from then on. The browser
+/// asks for its script again on a page load: that is the chance to end it.
+#[tokio::test]
+async fn a_service_worker_left_at_this_address_is_told_to_remove_itself() {
+    for (name, token) in [("worker", None), ("worker-token", Some(TOKEN))] {
+        let (base, _engine) = spawn(name, token).await;
+        for path in ["/sw.js", "/", "/api/v1/health"] {
+            let resp = reqwest::Client::new()
+                .get(format!("{base}{path}"))
+                .header("service-worker", "script")
+                .header("sec-fetch-site", "same-origin")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200, "{path}");
+            assert_eq!(resp.headers()["content-type"], "text/javascript");
+            assert_eq!(resp.headers()["cache-control"], "no-store");
+            let script = resp.text().await.unwrap();
+            assert!(script.contains("registration.unregister()"), "{script}");
+        }
+    }
+}
+
 // ---------- browser-facing headers ----------
+
+/// These are read as booleans, and anything else as never set: redaction that
+/// was "turned on" with a string would leave card numbers in the transcript.
+#[tokio::test]
+async fn a_switch_that_is_not_a_boolean_is_refused_when_saved() {
+    let (base, engine) = spawn("switch-settings", None).await;
+    let client = reqwest::Client::new();
+    let put = |body: serde_json::Value| {
+        client
+            .put(format!("{base}/api/v1/settings"))
+            .json(&body)
+            .send()
+    };
+
+    for key in [
+        "dictation_polish",
+        "redact_pii",
+        "retain_raw_audio",
+        "use_gpu",
+        "mcp_enabled",
+    ] {
+        for bad in [serde_json::json!("true"), serde_json::json!(1)] {
+            let resp = put(serde_json::json!({ key: bad })).await.unwrap();
+            assert_eq!(resp.status(), 400, "{key}: {bad}");
+            assert!(resp.text().await.unwrap().contains(key));
+        }
+        assert!(!engine.store().all_settings().unwrap().contains_key(key));
+        let resp = put(serde_json::json!({ key: true })).await.unwrap();
+        assert_eq!(resp.status(), 200, "{key}");
+    }
+
+    // Null hands a key config.toml also has back to it. The others have
+    // nothing to go back to.
+    for (key, status) in [
+        ("retain_raw_audio", 200),
+        ("use_gpu", 200),
+        ("redact_pii", 400),
+    ] {
+        let resp = put(serde_json::json!({ key: null })).await.unwrap();
+        assert_eq!(resp.status(), status, "{key}");
+    }
+}
 
 /// `stt_language` ends up in a provider URL, so a bad value has to be refused
 /// when it is saved, not discovered at the next Start.
@@ -451,6 +550,144 @@ async fn rest_refuses_another_page_on_this_machine() {
         assert_eq!(resp.status(), 403, "DELETE from {origin}");
     }
     assert!(engine.store().get_session("s1").unwrap().is_some());
+}
+
+/// Status of a request carrying `headers` and no Origin.
+async fn status_with(
+    base: &str,
+    method: reqwest::Method,
+    path: &str,
+    headers: &[(&'static str, String)],
+) -> u16 {
+    let mut req = reqwest::Client::new().request(method, format!("{base}{path}"));
+    for (name, value) in headers {
+        req = req.header(*name, value);
+    }
+    req.send().await.unwrap().status().as_u16()
+}
+
+#[tokio::test]
+async fn another_sites_page_is_refused_when_it_sends_no_origin() {
+    use reqwest::Method;
+    let (base, engine) = spawn("no-origin", None).await;
+    let host = base.strip_prefix("http://").unwrap();
+    engine
+        .store()
+        .set_setting("mcp_enabled", &serde_json::json!(true))
+        .unwrap();
+    let foreign: Vec<Vec<(&'static str, String)>> = vec![
+        // An <img>, a link, a no-cors GET, a beacon.
+        vec![("sec-fetch-site", "cross-site".into())],
+        // A page on another localhost port.
+        vec![("sec-fetch-site", "same-site".into())],
+        vec![("referer", "http://127.0.0.1:8080/page".into())],
+        vec![("referer", format!("https://evil.example/{host}"))],
+        vec![("referer", format!("http://{host}@evil.example/"))],
+        vec![("referer", "about:blank".into())],
+        // In Internet Explorer's engine a page can write these two itself.
+        vec![
+            ("sec-fetch-site", "same-origin".into()),
+            ("origin", base.clone()),
+            ("referer", "http://127.0.0.1:8080/page".into()),
+        ],
+        // That engine on an https page, which sends nothing else.
+        vec![(
+            "user-agent",
+            "Mozilla/5.0 (Windows NT 10.0; Trident/7.0; rv:11.0) like Gecko".into(),
+        )],
+        // A page there that passes for the dashboard in every header it can
+        // write. The engine adds this one itself.
+        vec![
+            ("sec-fetch-site", "same-origin".into()),
+            ("referer", format!("{base}/")),
+            ("user-agent", "Mozilla/5.0 Chrome/140".into()),
+            ("ua-cpu", "AMD64".into()),
+        ],
+    ];
+    for headers in &foreign {
+        for (method, path) in [
+            (Method::GET, "/api/v1/sessions?q=word"),
+            (Method::GET, "/api/v1/llm/groq/models"),
+            (Method::POST, "/api/v1/sessions/none/stop"),
+            (Method::POST, "/mcp"),
+        ] {
+            let status = status_with(&base, method.clone(), path, headers).await;
+            assert_eq!(status, 403, "{method} {path} {headers:?}");
+        }
+        assert_eq!(ws_handshake(&base, headers).await, 403, "{headers:?}");
+        // The dashboard itself holds no data, and a link to it has to work.
+        if !headers.iter().any(|(name, _)| *name == "origin") {
+            assert_eq!(status_with(&base, Method::GET, "/", headers).await, 200);
+        }
+    }
+
+    // Pale Moon says "none" of another site's form, which is a POST.
+    let none = [("sec-fetch-site", "none".to_string())];
+    let stop = "/api/v1/sessions/none/stop";
+    assert_eq!(status_with(&base, Method::POST, stop, &none).await, 403);
+}
+
+#[tokio::test]
+async fn the_dashboard_and_local_tools_are_not_taken_for_another_page() {
+    use reqwest::Method;
+    let (base, engine) = spawn("own-pages", None).await;
+    engine
+        .store()
+        .set_setting("mcp_enabled", &serde_json::json!(true))
+        .unwrap();
+    let get = "/api/v1/sessions";
+    let stop = "/api/v1/sessions/none/stop";
+
+    // The dashboard: a fetch, the audio player, the export link, the socket.
+    let own = [
+        ("sec-fetch-site", "same-origin".to_string()),
+        ("referer", format!("{base}/")),
+    ];
+    assert_eq!(status_with(&base, Method::GET, get, &own).await, 200);
+    let mut post = own.to_vec();
+    post.push(("origin", base.clone()));
+    // 409: it reached the route, and nothing is recording.
+    assert_eq!(status_with(&base, Method::POST, stop, &post).await, 409);
+    assert_eq!(ws_handshake(&base, &post).await, 101);
+
+    // The same through Vite's proxy, which keeps the browser's Host.
+    let dev = [
+        ("host", "localhost:5173".to_string()),
+        ("sec-fetch-site", "same-origin".to_string()),
+        ("referer", "http://localhost:5173/".to_string()),
+    ];
+    assert_eq!(status_with(&base, Method::GET, get, &dev).await, 200);
+
+    // An address typed into the address bar.
+    let typed = [("sec-fetch-site", "none".to_string())];
+    assert_eq!(status_with(&base, Method::GET, get, &typed).await, 200);
+
+    // Curl and the overlay, and a client on Node's fetch.
+    let node = [("sec-fetch-mode", "cors".to_string())];
+    for tool in [&[] as &[_], &node] {
+        assert_eq!(status_with(&base, Method::GET, get, tool).await, 200);
+        assert_eq!(status_with(&base, Method::POST, stop, tool).await, 409);
+    }
+
+    // An MCP client on a browser's network stack. Not 403: it got as far as
+    // the MCP server, which wants a content type.
+    let status = status_with(&base, Method::POST, "/mcp", &typed).await;
+    assert!(![403, 404].contains(&status), "{status}");
+}
+
+#[tokio::test]
+async fn an_origin_that_cannot_be_read_is_refused() {
+    let (base, _engine) = spawn("odd-origin", None).await;
+    let odd = reqwest::header::HeaderValue::from_bytes(b"http://evil\xe9.com").unwrap();
+    for path in ["/", "/api/v1/health"] {
+        let resp = reqwest::Client::new()
+            .get(format!("{base}{path}"))
+            .header("origin", odd.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403, "{path}");
+    }
 }
 
 #[tokio::test]

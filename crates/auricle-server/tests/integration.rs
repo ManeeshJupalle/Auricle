@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use auricle_core::{AudioChunk, ChannelId, ChunkKind, Config, Result, Segment, SttEvent};
-use auricle_server::{build_router, AudioSource, Engine, EngineOptions, StartParams};
+use auricle_server::{
+    build_router, AudioSource, DictationParams, Engine, EngineOptions, StartParams,
+};
 use auricle_stt::{SessionCfg, SttKind, SttProvider, SttSession};
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
@@ -765,6 +767,63 @@ async fn failed_second_serve_leaves_the_live_session_alone() {
         session.meta.get("interrupted").is_none(),
         "a daemon that never started must not run crash recovery"
     );
+}
+
+/// `localhost` tries [::1] before 127.0.0.1, so a port left free there is
+/// another program's to answer on.
+#[tokio::test]
+async fn the_daemon_answers_on_ipv6_loopback_too() {
+    if std::net::TcpListener::bind("[::1]:0").is_err() {
+        return; // no IPv6 on this machine
+    }
+    let engine = fake_engine(Config::default(), "ipv6");
+    let (base, daemon) = run_daemon(&engine).await;
+    let ipv6 = base.replace("127.0.0.1", "[::1]");
+    // The first answer comes once the daemon has both.
+    for base in [base, ipv6] {
+        let health = get_json(&base, "/api/v1/health").await;
+        assert_eq!(health["status"], "ok", "{base}");
+    }
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn a_program_already_on_ipv6_loopback_does_not_stop_the_daemon() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let Ok(_other) = std::net::TcpListener::bind(("::1", addr.port())) else {
+        return; // no IPv6 on this machine
+    };
+    let engine = fake_engine(Config::default(), "ipv6-taken");
+    let daemon = tokio::spawn(auricle_server::serve_engine(engine, listener, None));
+    let health = get_json(&format!("http://{addr}"), "/api/v1/health").await;
+    assert_eq!(health["status"], "ok");
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn health_says_when_a_dictation_has_the_microphone() {
+    let (base, engine) = spawn_server("health-dictating").await;
+    let health = || get_json(&base, "/api/v1/health");
+    assert_eq!(health().await["dictating"], false);
+    assert_eq!(health().await["unsaved"], serde_json::json!({}));
+
+    let started = engine
+        .start_dictation(DictationParams {
+            audio: Some(AudioSource::WavFile {
+                path: fixture_path(),
+                channel: ChannelId::Mic,
+            }),
+            ..DictationParams::default()
+        })
+        .await
+        .unwrap();
+    let during = health().await;
+    assert_eq!(during["dictating"], true);
+    assert_eq!(during["state"], "idle", "that one is about meetings");
+
+    engine.cancel_dictation(Some(&started.id)).await.unwrap();
+    assert_eq!(health().await["dictating"], false);
 }
 
 #[tokio::test]

@@ -17,15 +17,18 @@ export function WhereMark({
 export function TapeLegend({
   left = 'Them',
   right = 'You',
-  lost,
+  lost = [],
 }: {
   left?: string;
   right?: string;
-  /** The channel whose device has gone. */
-  lost?: string;
+  /** The channels whose device has gone. */
+  lost?: string[];
 }) {
   return (
-    <div className={`tape-legend ${lost ? `lost-${lost}` : ''}`} aria-hidden="true">
+    <div
+      className={['tape-legend', ...lost.map((channel) => `lost-${channel}`)].join(' ')}
+      aria-hidden="true"
+    >
       <span className="them">{left}</span>
       <span className="you">{right}</span>
     </div>

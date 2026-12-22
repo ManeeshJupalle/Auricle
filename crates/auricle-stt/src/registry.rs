@@ -61,31 +61,38 @@ pub fn provider_statuses(cfg: &Config, data_dir: &Path) -> Vec<ProviderStatus> {
 
     #[cfg(feature = "cloud")]
     {
-        let key_status = |var: &str| {
+        let key_status = |key: &str, var: &str| {
+            let shown = auricle_core::env_name_shown(key, var);
             if auricle_core::secret_present(var) {
-                (true, format!("key present ({var})"))
+                (true, format!("key present ({shown})"))
             } else {
                 (
                     false,
-                    format!("{var} not set (environment or credential store)"),
+                    format!("{shown} not set (environment or credential store)"),
                 )
             }
         };
-        let (ready, detail) = key_status(&cfg.stt.deepgram.api_key_env);
+        let (ready, detail) = key_status("stt.deepgram.api_key_env", &cfg.stt.deepgram.api_key_env);
         out.push(ProviderStatus {
             id: "deepgram",
             kind: SttKind::CloudStreaming,
             ready,
             detail,
         });
-        let (ready, detail) = key_status(&cfg.stt.groq_whisper.api_key_env);
+        let (ready, detail) = key_status(
+            "stt.groq-whisper.api_key_env",
+            &cfg.stt.groq_whisper.api_key_env,
+        );
         out.push(ProviderStatus {
             id: "groq-whisper",
             kind: SttKind::CloudBatch,
             ready,
             detail,
         });
-        let (ready, detail) = key_status(&cfg.stt.openai_compat.api_key_env);
+        let (ready, detail) = key_status(
+            "stt.openai-compat.api_key_env",
+            &cfg.stt.openai_compat.api_key_env,
+        );
         out.push(ProviderStatus {
             id: "openai-compat",
             kind: SttKind::CloudBatch,
@@ -196,5 +203,29 @@ mod tests {
         assert!(msg.contains("AURICLE_TEST_NO_SUCH_KEY_DG"), "{msg}");
         let msg = expect_err("groq-whisper", &cfg).await;
         assert!(msg.contains("AURICLE_TEST_NO_SUCH_KEY_GROQ"), "{msg}");
+    }
+
+    #[cfg(feature = "cloud")]
+    #[tokio::test]
+    async fn a_key_pasted_where_its_name_goes_is_never_printed() {
+        let pasted = "gsk_Ab3dEfGh1jKlMnOpQrStUvWxYz";
+        let mut cfg = Config::default();
+        cfg.stt.deepgram.api_key_env = pasted.to_string();
+        cfg.stt.groq_whisper.api_key_env = pasted.to_string();
+        cfg.stt.openai_compat.api_key_env = pasted.to_string();
+
+        let mut said: Vec<String> = provider_statuses(&cfg, Path::new("none"))
+            .into_iter()
+            .map(|s| s.detail)
+            .collect();
+        for id in ["deepgram", "groq-whisper", "openai-compat"] {
+            said.push(expect_err(id, &cfg).await);
+        }
+        let said = said.join("\n");
+        assert!(!said.contains(pasted), "{said}");
+        for key in ["deepgram", "groq-whisper", "openai-compat"] {
+            let key = format!("stt.{key}.api_key_env");
+            assert_eq!(said.matches(&key).count(), 2, "{said}");
+        }
     }
 }

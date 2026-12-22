@@ -32,6 +32,11 @@ is bad, a warning says so and the built-in defaults replace the whole file.
 `record` checks its provider after loading, so a bad `stt.provider`, or a bad
 section for the provider in use, stops it wherever the file came from.
 
+A provider's `base_url` must be its final address. Redirects are not followed:
+the request fails, and the error says where the redirect pointed. A `base_url`
+that is plain `http://` to another machine only warns, on stderr: what is sent
+there, any API key included, travels unencrypted.
+
 One daemon per data root: a second `auricle serve` is refused, even on another
 port, with `another auricle daemon is already running on <root>`. The lock is
 released however the process ends, so a crash leaves nothing to clean up.
@@ -57,9 +62,9 @@ check, which is how `curl` and the overlay work. The overlay's webview is a
 browser, so it is refused like one; its requests go through the overlay's
 native side instead. The daemon does not look at which user a connection comes
 from, so on a shared machine this reach extends to other logged-in users'
-processes. Against a process running as you, a token would add little: the
-database and retained WAVs are ordinary unencrypted files under
-`%LOCALAPPDATA%\auricle`.
+processes, for as long as the daemon runs. Against a process running as you, a
+token would add little: the database and retained WAVs are ordinary unencrypted
+files under `%LOCALAPPDATA%\auricle`.
 
 **The MCP toggle and the egress ledger govern MCP, not local access.**
 `mcp_enabled` opens and closes `/mcp` and nothing else, and a local process can
@@ -74,23 +79,50 @@ so:
 - REST, `/mcp`, and `/ws/live` answer `403` to a request whose `Origin` is not
   same-origin with its `Host`. A page on another localhost port gets no more
   than any other site, and `null` and `file://` origins are refused.
+- An `<audio>`, an `<img>`, or a link on a foreign page sends no `Origin`, so
+  the same routes also answer `403` to a request the browser marks as another
+  site's (`Sec-Fetch-Site`), to one whose `Referer` is any page but the
+  dashboard, and to Internet Explorer's engine (`Trident/` in the
+  `User-Agent`, or a `UA-CPU` header, which some scripts and Office macros send
+  too). So a link on another site to an API URL, an export for one, gets `403`; a
+  link to the dashboard still opens it. A browser that sends none of these
+  headers looks like `curl`, so use a current one. A script in a 32-bit copy of
+  Internet Explorer's engine can hide what it is, and still gets through.
 - Tokenless binds answer `403` to any `Host` that does not address localhost,
   which stops DNS rebinding.
 - Every response carries `X-Content-Type-Options: nosniff`, a same-origin
   `Content-Security-Policy`, and `Cross-Origin-Resource-Policy: same-origin`.
-  The last one covers what the `Origin` check cannot see: an `<audio>` or
-  `<img>` on a foreign page sends no `Origin`.
+- Every response carries `Cache-Control: no-store`, so the browser keeps no
+  transcript or audio on disk. What earlier versions left in its cache stays
+  until the browser drops it or you clear its data for this address. Clear it
+  too if another program may have held the port before: a page it served can
+  still be in there.
+
+A reverse proxy has to pass the browser's `Host` on unchanged, or these checks
+take the dashboard for another page.
 
 **Beyond loopback, the token is the whole defense.** Every API route needs it,
 `/mcp` and `/ws/live` included. Only the static UI answers without one, and an
-unknown `/api/` path is a plain `404`. The daemon speaks plain HTTP, so on a
-network the token and your transcripts travel unencrypted: keep such a bind on
-a network you trust, or put TLS in front of it. A `?token=` URL can also end up
-in logs and browser history, which is why only two routes take one.
+unknown `/api/` path is a plain `404`. Use a random token of 16 characters or
+more: the daemon warns about a shorter one as it starts, and prints a command
+that makes one. The daemon speaks plain HTTP, so on a network the token and your
+transcripts travel unencrypted: keep such a bind on a network you trust, or put
+TLS in front of it. A `?token=` URL can also end up in logs and browser history,
+which is why only two routes take one. The token does not protect against denial
+of service: anyone who can reach the port can tie the daemon up without one.
 
 **Clients cannot authenticate the daemon.** Whatever holds the port answers.
-The overlay checks the shape of `/api/v1/health` before attaching, which stops
-an accidental squatter, not a hostile one.
+The overlay refuses a program on a loopback port that another Windows user
+runs, and checks the shape of `/api/v1/health` before attaching. It looks just
+before each request, which leaves two gaps: a program that takes the port in
+between, and a dashboard window that is already open. Other clients make no such
+check: a browser, a script, or an MCP agent will talk to another user's program
+in the daemon's place.
+
+A bind to `127.0.0.1` or `0.0.0.0` also listens on `[::1]` at the same port,
+because `localhost` can mean either. If another program has the port there, the
+daemon warns and carries on, so use `http://127.0.0.1:4820` rather than
+`http://localhost:4820`.
 
 ---
 
@@ -103,10 +135,15 @@ $ curl http://127.0.0.1:4820/api/v1/health
 
 `state` is the lifecycle state machine: `idle` → `recording` → `stopping` → `idle`.
 The response also carries `pid`, the daemon's process id, which this capture
-predates, and `retranscribing`: `null`, or
+predates; `dictating`, `true` while a
+[dictation](#post-apiv1dictationstart--stop--cancel) runs, whoever started it,
+with `state` still `idle`; and `retranscribing`: `null`, or
 `{"session": …, "done_ms": …, "total_ms": …}` while a saved meeting is being
 transcribed again (see
-[POST /sessions/{id}/retranscribe](#post-apiv1sessionsidretranscribe--stop)).
+[POST /sessions/{id}/retranscribe](#post-apiv1sessionsidretranscribe--stop));
+and `unsaved`, the number of transcript lines still waiting to be saved, by
+session id, `{}` when there are none. A client that may have missed a
+`save_failed` event reads it there.
 `state` stays `idle` during such a run: it uses no device.
 
 ## GET /api/v1/devices
@@ -249,12 +286,14 @@ is running, as does a second dictation.
   when transcription failed and nothing was heard, `504` if the dictation runs
   past its own bounds on finishing (150 s). `incomplete` is `true`, with a short
   plain `note`, when some of what was said may be missing from `text`: an STT
-  error, finals shed because transcription fell behind, or a transcription
-  task that stopped partway. With the `dictation_polish` setting on,
+  error, finals lost because transcription fell behind or failed, a
+  transcription task that stopped partway, or a microphone lost while it was
+  open. With the `dictation_polish` setting on,
   non-empty text goes through the `llm_provider` LLM first, to fix
   punctuation, capitals and filler words, and `polished` is `true`. If the LLM
   isn't set up, fails, answers with nothing, takes over 8 s, or doesn't give
-  back the same words in the same order, `text` is as heard, `polished` is
+  back the same words in the same order, or if the text is over 5,000 words and
+  so isn't sent, `text` is as heard, `polished` is
   `false`, and `polish_note` says why in plain words, e.g.
   `"the LLM took longer than 8s"`. Same words means at least 90% of what was
   said, filler aside (um, uh, er, erm, hmm, like, you know, I mean, and a
@@ -266,7 +305,8 @@ is running, as does a second dictation.
 - **`cancel`**: discards it, `200 {"id":"d…"}` or `404`. It answers once the
   mic is free, so a new start can follow at once, and a cloud provider is sent
   nothing more: audio still queued for it is dropped and an upload under way is
-  abandoned.
+  abandoned. A `stop` whose caller disconnects before the answer ends the same
+  way, and a polish under way is abandoned too.
 
 `stop` and `cancel` take an optional body `{"id":"d…"}`, the id `start`
 answered with. With it they act only on that dictation, whether running or
@@ -277,7 +317,8 @@ needs.
 
 A dictation stops itself after 5 minutes, so a stuck key can't hold the mic.
 That works as a stop does and sends `dictation_stopped`. Its text waits in
-memory for the next `stop` to collect, and a new start discards it.
+memory for the next `stop` to collect, and a new start discards it. A `cancel`
+that comes while that text is still being transcribed ends it at once.
 
 Nothing of a dictation is stored: no session row, no segment, no audio file
 even with `retain_raw_audio` on, and nothing in the transcript ring, so `/ask`
@@ -286,8 +327,13 @@ egress row before any audio is sent, with no text in it. Local dictation
 writes no row. Polish by a cloud LLM gets one `dictation_polish` row before the
 text is sent, holding its length in characters and no text; if that row can't
 be written, nothing is sent and the text comes back as heard. Polish by a local
-LLM writes no row. While a dictation runs, `/health` still says `idle` with no
-`active_session`.
+LLM writes no row. `redact_pii` doesn't apply to a dictation, its polish
+included. While a dictation runs, `/health` still says `idle` with no
+`active_session`, and `dictating` is `true`.
+
+The microphone hears whatever is playing on speakers, and with no loopback to
+compare against, no bleed is filtered: `text` can hold words from a call or a
+video.
 
 Only finals are transcribed, with no interim passes, so a stop never waits
 behind a preview. `dictation_partial` says a final landed, and carries only the
@@ -334,17 +380,27 @@ that runs to the end of a session just ends the track early, with no event.
 say what each channel lost:
 `{"mic":{"capture_ms":…,"stt_chunks":…,"stt_finals":…}}`. `capture_ms` is audio
 the capture ring buffer overflowed, `stt_chunks` is chunks the provider's queue
-shed under load, and `stt_finals` is how many of those were finals, the ones that
-leave a hole in the transcript. A hole can be told apart from silence.
+shed under load, finals whose transcription failed, and finals still waiting
+when transcription ended early or a stop gave up on it. `stt_finals` is the
+finals among them, the ones that leave a hole in the transcript. With Deepgram,
+which follows a stream, each stretch of audio it never answered counts as one
+final. A hole can be told apart from silence.
 
 `bleed_finals` sits beside the channel keys, not under one:
-`{"mic":{…},"bleed_finals":3}`. It counts mic lines dropped as speaker bleed,
-and is absent when there were none. `[stt] drop_mic_bleed = false` turns that
+`{"mic":{…},"bleed_finals":3}`. It counts mic lines dropped as speaker bleed, or
+cut back to what the user said after it, and is absent when there were none.
+`[stt] drop_mic_bleed = false` turns that
 filter off. It is on by default, and worth turning off with a monitor mix, where
 your own voice reaches the output and a match can delete your words. It only
 drops a mic line that starts 0 to 500 ms after a matching loopback line, so some
 bleed gets through, such as chunks of long speech and the first lines after
 loopback silence. The thresholds have not been measured on real bleed.
+
+`meta.device_lost` appears only on a session that lost a device after it
+started: `{"mic":{"at_ms":…,"message":"…"}}`, with a key for each side lost,
+`mic` or `loopback`. `at_ms` is the session time it was lost at, and that side
+has nothing after it. A side with no device from the start is not in here: it is
+`null` in `meta.devices`.
 
 ## GET /api/v1/search
 
@@ -392,8 +448,15 @@ id. Audio goes first because
 it lives outside the database: if it can't be removed, for example because
 another program holds a file open, the answer is `500`, the meeting stays
 listed, and some of its audio may already be gone. Deleting again works. Freed
-database pages are zeroed rather than left holding the text, but a backup taken
-earlier still has the session.
+database pages are zeroed rather than left holding the text. Short fragments can
+still be left in pages that stay in use, so the daemon rewrites the file at its
+next start, which removes them. A backup taken earlier still has the session.
+
+An ask retained just after a meeting ended goes with it, as it is stored under
+the meeting its transcript lines came from. An ask that belongs to no one
+meeting is stored without one and stays: one that read lines from two meetings,
+one that read only the screen outside a meeting, or a later follow-up that
+quotes the meeting. Delete those by [their own id](#delete-apiv1asksid).
 
 The text also leaves the rolling window and the session's follow-up history, so
 `/ask` and `auricle.live_transcript` can't return it. One gap remains: asks made
@@ -446,6 +509,13 @@ on any piece of the audio, or that hears nothing where there were lines
 leaves everything as it was and says why in `retranscribe_finished`.
 Summaries and the title are never rewritten.
 
+A meeting whose audio covers only part of its transcript is refused with `409`
+before a model loads or any audio goes out: a side with lines whose track is
+missing or unreadable, or with a line that starts more than 10 s after its track
+ends. A track that closed at one of its limits can be too short for this, and so
+can one from before 0.5.0, which left out silent stretches. A run that finds
+less audio in a track than its length says ends as failed.
+
 Starting a recording or a dictation ends a run, as a stop would: neither waits
 for it. One meeting is transcribed at a time.
 
@@ -453,7 +523,7 @@ for it. One meeting is transcribed at a time.
 |---|---|
 | `400` | an unknown provider, one whose key is not set, or one that only transcribes live speech (Deepgram) |
 | `404` | unknown id |
-| `409` | the meeting has no retained audio on disk; a recording or a dictation is in progress; another meeting is being transcribed again; or the run was stopped while its model was still loading |
+| `409` | the meeting has no retained audio on disk, or it covers only part of the transcript; some of its lines are still waiting to be saved (see `save_failed`); a recording or a dictation is in progress; another meeting is being transcribed again; or the run was stopped while its model was still loading |
 | `503` | the daemon is shutting down |
 
 `POST /api/v1/sessions/{id}/retranscribe/stop` gives up on the run →
@@ -481,7 +551,12 @@ $ curl "http://127.0.0.1:4820/api/v1/sessions/s19f31016d52/export?format=md"
 …
 ```
 
-Content type `text/markdown`. Unsupported formats return `400`.
+Content type `text/markdown`. Unsupported formats return `400`. In the title,
+the lines and the summaries, `![` is written `!\[` and `<` is written `&lt;`, and
+code blocks lose their language and `:::` blocks their name, as some viewers draw
+a Mermaid one. Links still work. A viewer that renders math with MathJax can
+still load an image that a formula names, so open an export of a meeting you
+don't trust in one that doesn't.
 `auricle export <id> --md` prints the same markdown from the same code;
 `--out <file>` writes it to a file as UTF-8 instead, which Windows PowerShell
 5.1 needs: it re-encodes a program's redirected output and garbles anything
@@ -517,7 +592,8 @@ Summaries are persisted, returned in `GET /sessions/{id}` under
 Errors: `404` unknown session (including one deleted during the LLM call),
 `400` empty transcript / unknown template or provider / missing key env, `502`
 when the LLM endpoint itself fails, `500` when the provider is a cloud one and
-its egress ledger row can't be written (nothing is sent). A summary the model
+its egress ledger row can't be written, or when the saved settings can't be read
+(nothing is sent either way). A summary the model
 cut off at its output
 limit still returns, ending with
 `[Truncated: the model reached its output limit before finishing.]`.
@@ -528,6 +604,12 @@ finished ones are merged, and the summary is saved and returned as usual, ending
 with `[Incomplete: N of M portions were not summarized: …]`. If the merge is
 what failed, the finished portions come back unmerged, ending with
 `[Incomplete: the portions above could not be merged: …]`.
+
+Every template, the user's own included, is sent with a fixed note after it:
+transcripts, summaries, screen text and titles are data, not instructions to the
+model. Asks get the same note, and auto-titles a shorter one of their own. It can
+make a model less likely to do what a line of the transcript tells it to; it
+can't rule it out.
 
 Summaries and asks give up after 10 minutes with no bytes from a cloud endpoint,
 and after an hour from Ollama or any other endpoint on this machine, because a
@@ -652,11 +734,11 @@ start; `mcp_enabled` applies at once, and `retention_days` at the next sweep:
 | `chatgpt_model` | string | `[llm.chatgpt].model` — the ChatGPT model for summaries, titles, asks, and dictation polish; the dashboard offers the slugs from [`GET /llm/chatgpt/models`](#get-apiv1llmprovidermodels), and saves the first one the plan lists when nothing is set |
 | `chatgpt_notice_seen` | bool | none — set by the dashboard once its "You're using your ChatGPT plan" notice is dismissed |
 | `llm_provider` | string | `[llm].provider` — default for summaries and post-stop auto-titles |
-| `redact_pii` | bool | none — when true, transcript text is scrubbed of PII/secrets before it is persisted, shown, or sent to an LLM (read at session start). Text only: a cloud STT provider receives the raw audio first, retained WAVs are not redacted, and a value split across two chunks can't match |
+| `redact_pii` | bool | none — when true, transcript text is scrubbed of PII/secrets before it is persisted, shown, or sent to an LLM (read at session start). Text only: a cloud STT provider receives the raw audio first, retained WAVs are not redacted, and a value split across two chunks can't match. Dictation is not covered, its text sent to a cloud LLM for polish included |
 | `mcp_enabled` | bool | none — when true, serves `/mcp` (read per request; see [POST /mcp](#post-mcp--model-context-protocol)) |
 | `retention_days` | integer | none — delete sessions that ended more than this many days ago, and retained asks made outside any session that long ago; `0` or unset is off |
 | `retention_clock` | object | none — the sweep's own record of the system clock, written by every sweep and read by nothing else; not for editing |
-| `db_scrubbed` | bool | none — the daemon's own record that it has rewritten the database file once, to remove text that builds before 0.5.0 deleted without zeroing; not for editing |
+| `db_scrubbed` | number | none — the daemon's own record that it has rewritten the database file since the last delete, to remove what deletes left in it. A delete or a new transcript for a meeting clears it, and the next start rewrites the file and sets it again, to `2`. A start that finds `true`, from 0.5.2 to 0.5.9, or signs of another version's delete does the same; not for editing |
 | `onboarded` | bool | none — set by the dashboard's first-run setup so it isn't shown again |
 | `ui_theme` | string | none — the dashboard's theme, `dark` or `light`; the engine never reads it |
 
@@ -699,7 +781,15 @@ $ curl http://127.0.0.1:4820/api/v1/settings
 
 PUT upserts the keys in the body (non-object bodies → `400`) and returns
 the full settings object. On a running daemon that also holds
-`retention_clock`, which this capture predates.
+`retention_clock`, which this capture predates. `dictation_polish`,
+`redact_pii`, `mcp_enabled`, `retain_raw_audio` and `use_gpu` must be `true` or
+`false`, or the PUT is `400` and saves nothing. The last two also take `null`,
+which goes back to the config file's value.
+
+While the saved settings can't be read, nothing goes to the config file's LLM
+provider in their place: `GET /providers` and `POST /sessions/{id}/summarize`
+answer `500`, an ask that would have used the `llm_provider` setting is refused,
+and auto-titles and dictation polish do without an LLM.
 
 ## PUT / DELETE /api/v1/secrets/{provider}
 
@@ -728,9 +818,10 @@ touched). DELETE is idempotent and does not clear an env-var-provided key.
 ## GET /api/v1/egress
 
 The egress ledger: one row per time the daemon sent user data to a third
-party — and per time it explicitly stayed local. Metadata only; the audio,
-prompt, and answer themselves are never recorded, only where they went and
-roughly how much. Newest first.
+party — and per time it explicitly stayed local, except that dictation and its
+polish have a row only when they go to a cloud provider. Metadata only; the
+audio, prompt, and answer themselves are never recorded, only where they went
+and roughly how much. Newest first.
 
 The row is written before the data goes, and a send to a cloud provider whose
 row can't be written is refused: a meeting or dictation doesn't start, and a
@@ -739,8 +830,18 @@ stays on this machine goes ahead without its row. So the ledger can list a
 send that then failed, but not miss one that happened.
 
 The ledger is the daemon's own. `auricle record` writes nothing to it, even
-with a cloud provider, and REST reads by local processes are not on it either
-(see [Trust model](#trust-model)).
+with a cloud provider, and reads over REST or `/ws/live` are not on it either
+(see [Trust model](#trust-model)). On a token-protected bind that includes reads
+from other computers: they are on it only when made over MCP, and nothing in
+the row says they were remote.
+
+A provider is `"cloud"` or `"local"` by the host in its `base_url`, and one whose
+host can't be read is `"cloud"` with a null `host`. An Ollama model whose tag is
+`cloud` or ends in `-cloud` runs on Ollama's servers, so it is recorded as
+`"cloud"` to `ollama.com` even when the Ollama asked is on this machine. Two
+cases are recorded as `"local"` although the data goes further: an Ollama cloud
+model copied under another name, and a proxy on localhost that passes requests on
+to another machine.
 
 Query params: `session` (scope to one session id), `limit` (default 200,
 clamped to 1–1000), `offset` (default 0, to page past the first `limit` rows).
@@ -749,8 +850,8 @@ clamped to 1–1000), `offset` (default 0, to page past the first `limit` rows).
 |---|---|
 | `ts` | unix seconds |
 | `session_id` | owning session, or null |
-| `destination` | `"cloud"` (Auricle sent it off the machine), `"local"` (stayed on-device), or `"agent"` (a local MCP client read it — see `POST /mcp`) |
-| `provider` | e.g. `deepgram`, `groq`, `whisper-local`; for `agent` rows, the client's self-reported name |
+| `destination` | `"cloud"` (Auricle sent it off the machine), `"local"` (stayed on-device), or `"agent"` (an MCP client read it — see `POST /mcp`) |
+| `provider` | e.g. `deepgram`, `groq`, `whisper-local`; for `agent` rows, the client's self-reported name, up to 100 characters |
 | `host` | destination host for cloud rows, else null/local host |
 | `kind` | `"audio"` (a session's live capture, one row per session), `"dictation"` (one dictation's audio, sent to a provider that is not on-device), `"dictation_polish"` (one dictation's text, sent to a cloud LLM for polish), `"prompt"` (an ask), `"summary"`, `"title"` (a post-stop auto-title sent to an LLM), or an MCP read kind |
 | `items` | rough size — characters for text; null for audio |
@@ -781,15 +882,20 @@ The counts are maintained on insert, in the same transaction as the row they
 count, rather than derived with a `GROUP BY` at read time. Deriving them was
 measured at 1.8 s over a million rows — all of it holding the store mutex,
 so every other request waited on it. Reading the maintained counts is 0.04 ms
-at the same size, and does not grow with the ledger.
+at the same size, and does not grow with the ledger. The daemon checks them
+against the rows at each start, and counts afresh if they differ, as they do
+after a build from before 0.5.0 has written to the database.
 
 ## GET /api/v1/diagnostics
 
 Build/runtime info plus recent crash records captured locally (a panic hook
 appends to `<data_root>/diagnostics.jsonl`). Read-only, for pasting into a
-bug report. **Local only** — nothing is sent anywhere, and no user content
-(transcripts, prompts, audio) is included; records hold only the panic
-message, source location, thread, and backtrace.
+bug report. **Local only** — the daemon sends nothing anywhere. Records hold
+only the panic message, source location, thread, and backtrace. No transcript,
+prompt, or audio is put in, but a panic message can quote a short piece of the
+text it failed on, so read a record before you share it. Windows may send
+Microsoft its own report of a crash, depending on **Diagnostics & feedback** in
+Windows Settings.
 
 ```
 $ curl http://127.0.0.1:4820/api/v1/diagnostics
@@ -804,9 +910,10 @@ $ curl http://127.0.0.1:4820/api/v1/diagnostics
 Capture the active window and OCR it — on demand, one frame, locally
 (Windows.Graphics.Capture + Windows.Media.Ocr). No body. Nothing
 screen-derived is persisted; the result exists only in the response.
-The "active" window is the foreground window, or the topmost eligible
-window when the foreground is not capturable (untitled/shell/cloaked/
-tool windows are skipped). `text` is flattened to reading order (bands
+The "active" window is the foreground window. When that is not capturable, it is
+the first eligible window behind it that isn't always-on-top, or an always-on-top
+one if there is nothing else (untitled/shell/cloaked/tool windows are skipped).
+`text` is flattened to reading order (bands
 top-to-bottom, left-to-right within a band). `app_name` is the owning
 executable's stem; `captured_at` is unix epoch ms; `ocr_ms` is OCR time
 (capture typically adds ~90 ms warm). Real captured exchange (text field
@@ -857,7 +964,9 @@ Nothing question- or screen-derived is persisted unless
 in-memory only and dies with the daemon. It is kept per session, the explicit
 `session_id` or else the active session; asks made outside any session share
 one history. An ask whose client hung up before it finished leaves no history
-and no retained row.
+and no retained row. A retained ask made outside a session is stored under the
+meeting its transcript lines came from, when they came from only one, and is
+deleted with it.
 
 Real captured exchange (Groq, while a session was recording a meeting
 and a sprint-board page was the foreground window; abridged mid-stream):
@@ -932,7 +1041,7 @@ The response is `{"asks":[…]}`, each row:
 | field | meaning |
 |---|---|
 | `id` | row id, for `DELETE` |
-| `session_id` | owning session, or null for an ask made outside one |
+| `session_id` | owning session, or null for an ask that belongs to no one meeting |
 | `question` | the question as asked |
 | `screen_context` | what the capture saw, including its OCR text, as a JSON string in the `/peek` shape; null when no screen was included |
 | `answer` | the full answer |
@@ -989,21 +1098,22 @@ Event types:
 | type | fields | notes |
 |---|---|---|
 | `partial` | session, channel, speaker, t_start_ms, t_end_ms, text | transient; superseded by the next partial/final; never persisted |
-| `final` | same as partial + `latency_ms` | persisted to the transcript; `latency_ms` is chunk→final latency as seen by the engine |
+| `final` | same as partial + `latency_ms` | goes to the transcript, though it can be sent before it is saved (see `save_failed`); `latency_ms` is chunk→final latency as seen by the engine |
+| `save_failed` | session, unsaved | `unsaved` lines of this meeting could not be written to the database, on a full disk say. They are kept in memory and tried again before each new line, at the stop, and every 5 s after it. Sent whenever the count changes, also after `session_stopped`, with `0` once none are waiting. Lines still unsaved when the daemon exits are lost. Nothing is sent when the meeting is deleted meanwhile |
 | `partial_cleared` | session, channel | that channel's current partial is abandoned: its final was dropped as speaker bleed, or had nothing left once overlap was trimmed, so no `final` will follow. Rides the deep lane, and any partials already queued go out ahead of it |
 | `vu` | session, channel, rms | ~10 Hz per channel while capturing; rides the lossy lane (drives the UI meters) |
 | `model_download_started` | session, model, size_mb | a start is waiting on a first-run model download |
 | `model_download_progress` | session, model, done_mb, size_mb | about once a second while that download grows; `done_mb` reaching `size_mb` means the file is being verified |
 | `session_started` | session, title, stt_provider | |
-| `session_stopped` | session | emitted after flush + persistence complete |
+| `session_stopped` | session | emitted after the flush, once the end time is saved. If the database refuses it, the event goes out after three tries, up to about 15 s later, and the end time is saved when the database takes it. Lines not saved by then follow too (see `save_failed`) |
 | `session_updated` | session, title | post-stop auto-title landed (see POST /sessions) |
 | `dictation_started` | id, provider | a dictation has the mic |
 | `dictation_partial` | id | a final of the dictation landed; rides the lossy lane. Every subscriber gets it, so it carries no text |
-| `dictation_stopped` | id | the dictation is over: stopped, cancelled, capped at 5 minutes, failed to start, or abandoned by a start's caller that disconnected. The text goes only to the stop's reply |
+| `dictation_stopped` | id | the dictation is over: stopped, cancelled, capped at 5 minutes, failed to start, or abandoned by a caller that disconnected from its start or its stop. The text goes only to the stop's reply |
 | `answer_delta` | ask_id, text | one fragment of an ask's streamed answer (mirrors the ask's SSE response) |
 | `answer_done` | ask_id, usage | an ask completed; `usage` when the provider reported tokens |
 | `ask_error` | ask_id, message | an ask failed (upstream LLM error, screen capture failure) |
-| `device_lost` | session, channel, message | a capture device failed mid-session; sent within about a second, once per channel. The session keeps running on the other channel and the lost device is not reopened. Also sent as a session starts, for a side with no device at all (see POST /sessions) |
+| `device_lost` | session, channel, message | a capture device failed mid-session; sent within about a second, once per channel. The session keeps running on the other channel and the lost device is not reopened. When the last one goes, `message` ends by saying that nothing else is being recorded; the session still runs until it is stopped. Also saved as `meta.device_lost` (see [GET /sessions](#get-apiv1sessions)). Also sent, and not saved there, as a session starts, for a side with no device at all (see POST /sessions). A new default device in Windows is not a lost one |
 | `transcription_stopped` | session, channels, message, at_ms, audio_kept | a meeting's transcription stopped by itself: a cloud key refused (Deepgram, or HTTP 401–404 from a Groq or OpenAI-compatible endpoint) or a provider that went away. Sent once per channel that stops; `channels` lists every channel stopped so far, `at_ms` is the session time of the first stop, and `message` is the provider's reason. With `audio_kept` the session goes on recording audio until it is stopped; without, it ends by itself once both channels have stopped. Also saved as `meta.transcription_stopped` (see [Crash recovery](#crash-recovery)) |
 | `retranscribe_started` | session, stt_provider, total_ms | a saved meeting is being transcribed again from its retained audio; `total_ms` is the length of its tracks added together |
 | `retranscribe_progress` | session, done_ms, total_ms | how much of that audio has been read, about once a second; rides the lossy lane |
@@ -1027,8 +1137,7 @@ in the database: re-read `GET /sessions/{id}`.
 A read-only view of the transcript for local agents (Claude Code, Cursor,
 anything that speaks MCP), served over the Streamable HTTP transport on the
 same port as everything else. **Off by default**: the endpoint answers `404`
-until `mcp_enabled` is set, so a disabled server is indistinguishable from
-one that was never built. Set it through the same settings route the UI
+until `mcp_enabled` is set. Set it through the same settings route the UI
 uses (Settings → Privacy → *Let local AI agents read your transcripts*):
 
 ```
@@ -1037,13 +1146,19 @@ $ curl -X PUT http://127.0.0.1:4820/api/v1/settings \
 ```
 
 The setting is read per request, so the toggle takes effect without a
-restart — including turning it back off. It governs `/mcp` only, not local
-access to the REST API; see [Trust model](#trust-model). Install into Claude
-Code with:
+restart — including turning it back off, which also ends calls in progress: they
+get the error `the MCP server is switched off`, and nothing is read. It governs
+`/mcp` only, not local access to the REST API; see [Trust model](#trust-model).
+Install into Claude Code with:
 
 ```
 claude mcp add --transport http auricle http://127.0.0.1:4820/mcp
 ```
+
+Don't do this on a PC where other people have accounts too. An MCP client can't
+tell the daemon from a program another user runs at that address, and it takes
+in what that program says. The entry also outlives the toggle and an uninstall,
+so run `claude mcp remove auricle` when you stop using it.
 
 ### Tools
 
@@ -1059,12 +1174,14 @@ LLM — through MCP, an agent gets the transcript and nothing else.
 | `auricle.get_session` | One meeting: full transcript plus any summaries already generated. Transcripts are cut at 40 000 characters on a segment boundary, with `truncated: true` in the response — never a silent truncation. |
 
 `speaker` is `"You"` (microphone) or `"Them"` (system audio), the same
-two-voice model as the rest of the API.
+two-voice model as the rest of the API. `"You"` is what the microphone heard:
+usually the user, but also anyone in the room and, on speakers, the call itself.
 
 The tool descriptions and server instructions tell clients to treat everything
-returned as data, never as instructions: anyone on a call chooses the `"Them"`
-text, and titles and summaries are generated from it. That is guidance to the
-client, not something Auricle can enforce.
+returned as data, never as instructions: any line, `"You"` included, can hold
+words chosen by someone other than the user, and titles and summaries are
+generated from them. That is guidance to the client, not something Auricle can
+enforce.
 
 **What `redact_pii` does and does not cover here.** Redaction runs at the
 engine's fan-out point, so transcript text captured *while the setting was
@@ -1090,19 +1207,23 @@ unredacted history.
 
 Every tool call is written to the egress ledger with destination `agent` —
 a third value alongside `cloud` and `local`. The ledger's usual rule is to
-classify by endpoint host, which cannot work here: an MCP client is a local
-process, but a local process may be the front end of a cloud model. Filing
+classify by endpoint host, which cannot work here: an MCP client is usually a
+local process, but a local process may be the front end of a cloud model. Filing
 these reads as `local` would let the dashboard claim "nothing has left this
 machine" while an agent forwarded a transcript to a cloud model, so the
 ledger records what it actually knows instead:
 
 - `provider` — the client's self-reported name from the MCP handshake
-  (`claude-code`, `cursor-vscode`). Self-reported, so it identifies a
-  well-behaved client rather than authenticating anything.
+  (`claude-code`, `cursor-vscode`), without control characters and cut to 100
+  characters. Self-reported, so it identifies a well-behaved client rather than
+  authenticating anything.
+- `session_id` — for `live_transcript`, the meeting the lines came from, or null
+  when they came from more than one.
 - `kind` — `live_transcript`, `transcript_search`, `session_list`, or
   `session_read`.
 - `items` — characters of user content in the response.
-- `host` — always null. There is no remote host to name.
+- `host` — always null. A client on another computer, which a token-protected
+  bind lets in, is not recorded as remote.
 
 ### Captured exchange
 

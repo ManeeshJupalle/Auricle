@@ -42,17 +42,38 @@ into `tauri.conf.json → plugins.updater.pubkey` verbatim (it is already
 base64). Keep `updater.key` OUT of the repo (gitignored) and back it up —
 GitHub secrets cannot be read back, so that file is the only copy.
 
-Then add two repository secrets (Settings → Secrets → Actions):
+A `--ci` key has no password, so anyone who can read `updater.key` can sign
+an update. Keep it in a folder only your account can open. Folders on a second
+drive are often open to every account on the PC; from a Command Prompt, this
+closes one:
+
+```
+icacls "<folder>" /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F" "SYSTEM:(OI)(CI)F"
+```
+
+`icacls "<folder>\updater.key"` should then list only you and SYSTEM.
+
+Then add two secrets to the `release` environment (Settings → Environments →
+`release` → Environment secrets):
 
 - `TAURI_SIGNING_PRIVATE_KEY` — contents of `updater.key`
 - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` — the password chosen above (unset is fine for a `--ci` key)
 
-Upload the key with a raw byte redirect (`gh secret set TAURI_SIGNING_PRIVATE_KEY < updater.key`
+Upload the key with a raw byte redirect (`gh secret set TAURI_SIGNING_PRIVATE_KEY --env release < updater.key`
 from bash/Git Bash) — piping through PowerShell 5.1 prepends a BOM and CI
 fails with "Invalid symbol 239, offset 0".
 
+Don't keep the key as a repository secret: a workflow on any pushed branch can
+read those, and the environment's reviewers are never asked. If it is one now,
+check that you still have `updater.key`, add the environment secret, and then
+delete the repository copy (`gh secret delete TAURI_SIGNING_PRIVATE_KEY`).
+
 Keep the private key out of git; if it is ever lost, updates for existing
-installs break (they only trust the matching public key).
+installs break (they only trust the matching public key). Changing the key, for
+example to one with a password, takes a transition release signed with the old
+key that carries the new public key. The updater only offers the latest
+release, so a copy that never installed the transition release can't update
+again.
 
 **Code signing (the remaining step).** Any valid signature gets the installer
 past Smart App Control; SmartScreen still warns until signed releases build
@@ -67,25 +88,25 @@ reputation. The options:
   since 2024, so it isn't worth its extra cost and hardware token.
 
 SignPath doesn't work through a sign command. It takes the MSI as a GitHub
-Actions artifact and hands back a signed one, so the release job has to be
-split in this order:
+Actions artifact and hands back a signed one. The release workflow already
+builds the MSI in one job and publishes it from another, in this order, so only
+step 2 is missing:
 
 1. Build the MSI without publishing it, and upload it as an artifact.
 2. Have SignPath sign `auricle.exe` and `auricle-overlay.exe` inside the MSI,
    then the MSI. It requires a product name and version on both, which they
-   carry.
+   carry. This goes in the `publish` job, before **Sign the update**.
 3. Make the updater signature from the **signed** MSI. It covers the file's
    exact bytes, so one made before signing would fail on every install that
    tries to update.
 4. Write `latest.json` and open the draft release.
 
-For a certificate with a signing tool of its own:
-
-1. Add `bundle.windows.signCommand` in `tauri.conf.json` (or wire
-   `TAURI_WINDOWS_SIGN_COMMAND`) to call its signing tool against the built
-   artifacts.
-2. Add the credentials as repo secrets and uncomment the signing env in
-   `.github/workflows/release.yml`.
+For a certificate with a signing tool of its own, call the tool on the MSI in
+the same place, and add its credentials as secrets of the `release`
+environment. That signs the installer only. `bundle.windows.signCommand` in
+`tauri.conf.json` would sign the two exe files too, but it runs in the `build`
+job (which passes `--no-sign`, so it is skipped now), where any build
+dependency could read the credentials.
 
 ## Cutting a release
 
@@ -100,36 +121,56 @@ For a certificate with a signing tool of its own:
 
    Then refresh the lockfiles: `cargo build` at the root and in
    `overlay/src-tauri`, and `npm install --package-lock-only` in `ui/` and
-   `overlay/`.
+   `overlay/`. CI and the release run cargo with `--locked`, so they fail on a
+   `Cargo.lock` that is out of date.
 2. Tag and push:
 
    ```
    git tag v0.4.0 && git push origin v0.4.0
    ```
 
-3. `.github/workflows/release.yml` waits for approval on the `release`
-   environment, then runs the release gate below. It builds the dashboard, the
-   engine sidecar, and the overlay; signs the updater artifacts; generates
-   `latest.json`; and opens a **draft** release with the MSI + `latest.json`
-   attached.
+3. `.github/workflows/release.yml` runs two jobs. `build` starts at once: it
+   runs the release gate below and builds the dashboard, the engine sidecar,
+   the overlay, and the MSI. It has no secrets, because any npm or cargo
+   dependency can run code there. `publish` then waits for approval on the
+   `release` environment. It signs the MSI for the updater, records its build
+   provenance, generates `latest.json`, and opens a **draft** release with the
+   MSI, its `.sig`, and `latest.json` attached.
 4. Smoke-test the MSI, then **publish** the draft. Publishing is what makes it
    the "latest" release the updater endpoint resolves to — existing installs
    pick it up on their next check.
-5. Check that the update downloads. `latest.json` points the updater at a
-   GitHub API URL (`api.github.com/repos/.../releases/assets/<id>`), not a
-   `releases/download` link, and only a published release serves it:
+5. Check that the update downloads. `latest.json` points the updater at the
+   MSI's `releases/download` link, and only a published release serves it:
 
    ```
-   curl -sIL -o /dev/null -w "%{http_code}" -H "Accept: application/octet-stream" <url from latest.json>
+   curl -sIL -o /dev/null -w "%{http_code}" <url from latest.json>
    ```
 
-   should print `200`. These downloads count toward GitHub's unauthenticated
-   API limit of 60 requests an hour per IP address.
+   should print `200`.
 
 To re-run a release by hand, start the workflow from the tag (Actions → Release
 → Run workflow → "Use workflow from" → **Tags**). From a branch it fails. Do it
 before the draft is published: the workflow won't upload into a published
-release: it fails or opens a separate draft.
+release, and stops with an error.
+
+The updater signature names the version it was made for, and copies newer than
+v0.5.9 refuse an update without that. The workflow takes care of it. If you ever
+sign an MSI by hand, pass the version yourself, in `overlay/`:
+`npx tauri signer sign --app-version <version> "<path to the MSI>"`.
+
+## Checking a download
+
+The release workflow records where each MSI was built. With the
+[GitHub CLI](https://cli.github.com) signed in, and the version you downloaded
+in place of `<version>`:
+
+```
+gh attestation verify "<path to the MSI>" --repo ManeeshJupalle/Auricle --signer-workflow ManeeshJupalle/Auricle/.github/workflows/release.yml --source-ref refs/tags/v<version>
+```
+
+It fails on a file that workflow didn't build from that release's tag. Keep
+`--source-ref`: without it, a changed copy of the workflow on any branch passes
+too. Releases up to v0.5.9 have no record, so it fails on those.
 
 ## winget
 
@@ -149,14 +190,16 @@ stored as a secret here.
 
 ## The release gate
 
-The release job stops before anything is signed if any of these fail:
+The `build` job stops before anything is signed if any of these fail:
 
 - **Tag and versions.** The run must be from a tag, and the tag must equal
   `v` + the version in all five files listed above.
 - **Tests.** Both vitest suites and `cargo test`.
 - **ggml flags.** The job sets `GGML_NATIVE=OFF`, then reads whisper-rs-sys's
-  `CMakeCache.txt` and requires `GGML_NATIVE` to be `OFF`, and `GGML_AVX2` and
-  `GGML_VULKAN` to be `ON`.
+  `CMakeCache.txt` and requires `GGML_NATIVE` to be `OFF`, `GGML_AVX2` and
+  `GGML_VULKAN` to be `ON`, and the C and C++ release flags to have `/O2` and
+  `/DNDEBUG`. Those two come from `.cargo/config.toml`; without them the speech
+  code is compiled unoptimized and with its debug asserts on.
   ggml has no runtime CPU dispatch, so a native build bakes in whatever the
   runner's CPU supports: the v0.4.1 draft came out with AVX-512 code that
   crashes on CPUs without it. Off selects ggml's portable AVX2 set. The job
@@ -184,18 +227,35 @@ The release job stops before anything is signed if any of these fail:
 
 ## The `release` environment
 
-The release job runs in a GitHub environment named `release`, because it is what
-touches the updater signing key. The workflow can only name the environment;
-protecting it is a repo setting, and until that is done the job runs unattended.
-GitHub creates the environment on the first run if it doesn't exist.
+The `publish` job runs in a GitHub environment named `release`, because it is
+what touches the updater signing key. It builds nothing, runs no install
+scripts, and of the installed packages runs only the Tauri CLI, by its path. The
+workflow can only name the environment; protecting it is a repo setting, and
+until that is done the job runs unattended. GitHub creates the environment on
+the first run if it doesn't exist.
 
 Set this once, under Settings → Environments → `release`:
 
 - **Required reviewers** — add whoever may approve a release.
 - **Deployment branches and tags** — restrict to the tag pattern `v*`.
 
-The two `TAURI_SIGNING_*` secrets can stay repository secrets. Moving them into
-this environment is stronger: only jobs that passed the reviewers can read them.
+The two `TAURI_SIGNING_*` secrets belong in this environment, not in the
+repository's: only jobs that passed the reviewers can read them here.
+
+## Tags, `main`, and published releases
+
+Also repo settings, each set once:
+
+- **Tags** — Settings → Rules → Rulesets → New tag ruleset, target `v*`, with
+  **Restrict updates** and **Restrict deletions**. A pushed release tag then
+  can't be moved, so when a release run fails on something that needs a commit,
+  bump the version instead of tagging again.
+- **`main`** — a branch ruleset with **Restrict deletions** and **Block force
+  pushes**. Direct pushes still work.
+- **Published releases** — Settings → General → Releases → **Enable release
+  immutability**. A published release's tag and files then can't be changed;
+  its notes can, and drafts aren't affected. It covers releases published after
+  it is turned on.
 
 ## Publishing to crates.io
 

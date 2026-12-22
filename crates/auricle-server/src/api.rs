@@ -1,17 +1,18 @@
 //! REST surface (architecture §4.8) + server bootstrap.
 
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use auricle_core::{Config, Error, Result};
 use axum::extract::{MatchedPath, Path, Query, State};
-use axum::http::{header, HeaderName, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde_json::json;
-use tokio::sync::{broadcast, Notify};
+use tokio::sync::{broadcast, Notify, Semaphore};
 
 use crate::engine::{
     DictationError, DictationParams, Engine, EngineOptions, RetranscribeError, RetranscribeParams,
@@ -147,6 +148,9 @@ fn router(
             state.clone(),
             token_middleware,
         ))
+        // Outside the token check, and on the same routes: a link to the
+        // dashboard from another site has to keep opening it.
+        .route_layer(axum::middleware::from_fn(other_pages_middleware))
         // Embedded web UI (ui/dist via rust-embed): everything that isn't
         // an API route serves static files, unknown paths fall back to
         // index.html (SPA).
@@ -208,6 +212,9 @@ async fn security_headers(mut response: Response) -> Response {
         HeaderName::from_static("cross-origin-resource-policy"),
         HeaderValue::from_static("same-origin"),
     );
+    // A browser would otherwise keep transcripts and audio on disk past their
+    // deletion here, and the token with them, in the audio's URL.
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 
@@ -231,7 +238,7 @@ pub async fn serve(cfg: Config, data_root: PathBuf, bind_override: Option<String
     crate::diagnostics::install_panic_hook(data_root.clone());
 
     let bind = bind_override.unwrap_or_else(|| cfg.server.bind.clone());
-    let addr: std::net::SocketAddr = bind
+    let addr: SocketAddr = bind
         .parse()
         .map_err(|e| Error::Config(format!("invalid bind address \"{bind}\": {e}")))?;
 
@@ -239,13 +246,18 @@ pub async fn serve(cfg: Config, data_root: PathBuf, bind_override: Option<String
     let token = if addr.ip().is_loopback() {
         None
     } else {
-        let var = cfg.server.token_env.clone();
-        Some(auricle_core::secret_lookup(&var).ok_or_else(|| {
+        let var = &cfg.server.token_env;
+        let shown = auricle_core::env_name_shown("server.token_env", var);
+        let token = auricle_core::secret_lookup(var).ok_or_else(|| {
             Error::Config(format!(
-                "binding to non-localhost {addr} requires a bearer token in {var} \
+                "binding to non-localhost {addr} requires a bearer token in {shown} \
                  (environment or credential store)"
             ))
-        })?)
+        })?;
+        if let Some(warning) = short_token_warning(shown, &token) {
+            eprintln!("{warning}");
+        }
+        Some(token)
     };
 
     // Bind before touching the database, so a port clash fails with nothing
@@ -261,6 +273,50 @@ pub async fn serve(cfg: Config, data_root: PathBuf, bind_override: Option<String
         provider_override: None,
     })?;
     serve_engine(engine, listener, token).await
+}
+
+/// A token shorter than this can be found by trying likely ones, and nothing
+/// slows the trying.
+const MIN_TOKEN_CHARS: usize = 16;
+
+/// What to say about a token too short to protect a bind beyond loopback. Not
+/// a refusal: a setup that has one has to keep starting after an update.
+fn short_token_warning(name: &str, token: &str) -> Option<String> {
+    (token.chars().count() < MIN_TOKEN_CHARS).then(|| {
+        format!(
+            "warning: the bearer token in {name} is shorter than {MIN_TOKEN_CHARS} characters. \
+             It is all that protects your transcripts from other devices on the network, and \
+             they could guess it. To make a random one, in PowerShell:\n  \
+             $b = [byte[]]::new(24); \
+             [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); \
+             [BitConverter]::ToString($b)"
+        )
+    })
+}
+
+/// A second listener, on [::1], for a bind that reaches 127.0.0.1 but not
+/// there. `localhost` tries [::1] first, so a program that took the port on
+/// it, another user's included, would answer http://localhost in Auricle's
+/// place and be sent the token. `None` where there is no IPv6, or that program
+/// got there first.
+async fn ipv6_loopback(addr: SocketAddr) -> Option<tokio::net::TcpListener> {
+    if addr.ip() != Ipv4Addr::LOCALHOST && addr.ip() != Ipv4Addr::UNSPECIFIED {
+        return None;
+    }
+    let port = addr.port();
+    match tokio::net::TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await {
+        Ok(listener) => Some(listener),
+        Err(e) => {
+            use std::io::ErrorKind::{AddrInUse, PermissionDenied};
+            if matches!(e.kind(), AddrInUse | PermissionDenied) {
+                eprintln!(
+                    "warning: [::1]:{port} is not Auricle's to use ({e}), so another program may \
+                     answer http://localhost:{port}. Use http://127.0.0.1:{port} instead."
+                );
+            }
+            None
+        }
+    }
 }
 
 /// Everything `serve` does once it has an engine and a port: answer requests
@@ -284,12 +340,23 @@ pub async fn serve_engine(
         "auricle listening on http://{addr} (data: {})",
         engine.data_root().display()
     );
+    let ipv6 = ipv6_loopback(addr).await;
+    let on_ipv6 = {
+        let app = app.clone();
+        async move {
+            match ipv6 {
+                Some(listener) => axum::serve(listener, app).await,
+                None => std::future::pending().await,
+            }
+        }
+    };
     // Run until asked to stop, then stop any active session cleanly before
     // exiting — an intentional shutdown must not be recorded as an
     // interrupted session. (No graceful connection drain: open WebSockets
     // would hold the process forever; clients auto-reconnect.)
     tokio::select! {
         result = axum::serve(listener, app) => result.map_err(Error::Io),
+        result = on_ipv6 => result.map_err(Error::Io),
         _ = retention_loop(engine.clone()) => Ok(()),
         _ = shutdown_on_signal(engine) => Ok(()),
         _ = shutdown.notified() => Ok(()),
@@ -434,6 +501,12 @@ async fn request_shutdown(State(state): State<AppState>) -> Response {
         .into_response()
 }
 
+/// How many `off_runtime` tasks run at once. A started one runs to its end
+/// even if its caller has gone, so without a limit a page that opens and drops
+/// searches would leave thousands to work through after it closed.
+const STORE_TASKS: usize = 4;
+static STORE_SLOTS: Semaphore = Semaphore::const_new(STORE_TASKS);
+
 /// Run store work on the blocking pool, the way `POST /peek` runs capture.
 /// These reads are unbounded and wait on the store mutex: inline, they would
 /// occupy a Tokio worker the capture pipeline needs to persist segments.
@@ -442,29 +515,41 @@ where
     F: FnOnce() -> Result<T> + Send + 'static,
     T: Send + 'static,
 {
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| Error::Io(std::io::Error::other(format!("store task failed: {e}"))))?
+    // Waited for here, where a caller that goes away leaves the queue, and
+    // held by the task, which outlives its caller.
+    let slot = STORE_SLOTS.acquire().await.expect("never closed");
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        f()
+    })
+    .await
+    .map_err(|e| Error::Io(std::io::Error::other(format!("store task failed: {e}"))))?
 }
 
-/// Answer 404 on every `/mcp` request while the MCP server is switched off,
-/// so a disabled endpoint is indistinguishable from an absent one.
+/// Whether the MCP server is switched on. A read that fails leaves it off.
+pub(crate) fn mcp_enabled(store: &Store) -> bool {
+    store
+        .all_settings()
+        .ok()
+        .and_then(|s| s.get("mcp_enabled").and_then(|v| v.as_bool()))
+        .unwrap_or(false)
+}
+
+/// Answer 404 on every `/mcp` request while the MCP server is switched off.
 ///
 /// The setting is read per request rather than at router build time: the
 /// toggle in Settings then takes effect immediately instead of at the next
 /// restart. The settings table is a handful of rows, and MCP is not a hot
 /// path, so the read is not worth caching, but it does take the store mutex,
-/// so it runs off the async workers. A read that fails leaves MCP off.
+/// so it runs off the async workers.
 async fn mcp_gate(
     State(state): State<AppState>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
     let store = state.engine.store();
-    let enabled = off_runtime(move || store.all_settings())
+    let enabled = off_runtime(move || Ok(mcp_enabled(&store)))
         .await
-        .ok()
-        .and_then(|s| s.get("mcp_enabled").and_then(|v| v.as_bool()))
         .unwrap_or(false);
     if !enabled {
         return (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response();
@@ -486,12 +571,12 @@ async fn auth_middleware(
         .get("host")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    if let Some(origin) = request
-        .headers()
-        .get("origin")
-        .and_then(|v| v.to_str().ok())
-    {
-        if !origin_allowed(origin, host.as_deref()) {
+    if let Some(origin) = request.headers().get("origin") {
+        // One that can't be read names no page this could vouch for.
+        let allowed = origin
+            .to_str()
+            .is_ok_and(|origin| origin_allowed(origin, host.as_deref()));
+        if !allowed {
             return forbidden("cross-origin requests are not allowed");
         }
     }
@@ -500,7 +585,68 @@ async fn auth_middleware(
     if state.token.is_none() && !host.as_deref().is_some_and(authority_is_loopback) {
         return forbidden("requests must address the daemon as localhost");
     }
+    // The dashboard has no service worker, so a browser asking for one's
+    // script is renewing what another program registered here while it held
+    // the port, and that worker would go on answering for the daemon.
+    if request
+        .headers()
+        .get("service-worker")
+        .is_some_and(|v| v == "script")
+    {
+        return ([(header::CONTENT_TYPE, "text/javascript")], REMOVE_WORKER).into_response();
+    }
     next.run(request).await
+}
+
+/// A service worker that replaces the one registered and then removes itself.
+const REMOVE_WORKER: &str = "self.addEventListener('install', () => self.skipWaiting());\n\
+     self.addEventListener('activate', (e) => e.waitUntil(self.registration.unregister()));\n";
+
+async fn other_pages_middleware(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let to_mcp = request.uri().path().starts_with("/mcp");
+    if from_another_page(request.method(), request.headers(), to_mcp) {
+        return forbidden("requests from another site's page are not allowed");
+    }
+    next.run(request).await
+}
+
+/// Whether a browser sent this for a page other than the dashboard. The origin
+/// check can't tell, because browsers send no Origin with an `<img>`, a link
+/// or a no-cors GET, and some leave it off a POST. Curl and the overlay send
+/// nothing this looks at.
+fn from_another_page(method: &Method, headers: &HeaderMap, to_mcp: bool) -> bool {
+    let reads = matches!(*method, Method::GET | Method::HEAD);
+    let site_ok = match headers.get("sec-fetch-site").map(HeaderValue::as_bytes) {
+        None | Some(b"same-origin") => true,
+        // The address bar, which only reads. Pale Moon also sends it with
+        // another site's form. /mcp takes nothing a form can send, and its
+        // clients may be built on a browser's network stack.
+        Some(b"none") => reads || to_mcp,
+        Some(_) => false,
+    };
+    // Checked even when the two headers above are in order: in Internet
+    // Explorer's engine a page can write those itself.
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    let referer_ok = headers.get(header::REFERER).is_none_or(|referer| {
+        let page = referer.to_str().ok().and_then(origin_authority);
+        page.and_then(|rest| rest.split(['/', '?', '#']).next())
+            .zip(host)
+            .is_some_and(|(page, host)| page.eq_ignore_ascii_case(host))
+    });
+    // That engine sends no Referer from an https page, and a page on another
+    // localhost port can make it name the daemon with a `<base>` tag, then
+    // read the answer, because the engine tells sites apart without the port.
+    // A script there can replace the User-Agent, but not the UA-CPU a 64-bit
+    // copy adds. A 32-bit copy adds none, so a script in one still gets by.
+    let old_engine = headers.contains_key("ua-cpu")
+        || headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|agent| agent.contains("Trident/"));
+    !site_ok || !referer_ok || old_engine
 }
 
 /// Routes where the token may ride in `?token=`, because a browser cannot set
@@ -587,13 +733,24 @@ fn origin_authority(origin: &str) -> Option<&str> {
 /// (handles `127.0.0.1:4820`, `localhost`, `[::1]:4820`, raw `::1`).
 pub(crate) fn authority_is_loopback(authority: &str) -> bool {
     let a = authority.trim();
-    let bare = if let Some(rest) = a.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
+    if a.contains('@') {
+        return false; // what follows it is the host
+    }
+    // Nothing but a port may follow the host: `[::1].evil.com`.
+    let (bare, port) = if let Some(rest) = a.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((ip, "")) => (ip, ""),
+            Some((ip, after)) if after.starts_with(':') => (ip, &after[1..]),
+            _ => return false,
+        }
     } else if a.matches(':').count() > 1 {
-        a // raw IPv6 literal: colons are part of the address, not a port
+        (a, "") // raw IPv6 literal: colons are part of the address, not a port
     } else {
-        a.split(':').next().unwrap_or(a)
+        a.split_once(':').unwrap_or((a, ""))
     };
+    if !port.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
     bare.eq_ignore_ascii_case("localhost")
         || bare
             .parse::<std::net::IpAddr>()
@@ -610,8 +767,10 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "version": env!("CARGO_PKG_VERSION"),
         "pid": std::process::id(),
         "state": state.engine.lifecycle_state(),
+        "dictating": state.engine.dictating(),
         "active_session": state.engine.active_session(),
         "retranscribing": state.engine.retranscription(),
+        "unsaved": state.engine.unsaved(),
     }))
 }
 
@@ -645,36 +804,54 @@ async fn devices() -> Response {
 
 /// Overlay the DB settings that steer LLM use onto the TOML config
 /// (mirrors the engine's STT overlay; precedence: settings > config file).
-/// Shared by the providers/summarize endpoints and the post-stop
-/// auto-titler.
+/// Going on without them could pick a cloud provider the user had switched
+/// away from, so an error here has to stop whatever the config was for.
+fn apply_llm_settings(cfg: &mut Config, store: &Store) -> Result<()> {
+    let settings = store.all_settings()?;
+    if let Some(m) = settings.get("ollama_model").and_then(|v| v.as_str()) {
+        cfg.llm.ollama.model = m.to_string();
+    }
+    if let Some(m) = settings.get("groq_model").and_then(|v| v.as_str()) {
+        cfg.llm.groq.model = m.to_string();
+    }
+    if let Some(m) = settings.get("chatgpt_model").and_then(|v| v.as_str()) {
+        cfg.llm.chatgpt.model = m.to_string();
+    }
+    if let Some(p) = settings.get("llm_provider").and_then(|v| v.as_str()) {
+        cfg.llm.provider = p.to_string();
+    }
+    Ok(())
+}
+
+/// [`apply_llm_settings`] for asks, titles and polish, which report a provider
+/// that can't be built. When the settings can't be read, this names one that
+/// can't be, so nothing is sent.
 pub(crate) fn overlay_llm_settings(cfg: &mut Config, store: &Store) {
-    if let Ok(settings) = store.all_settings() {
-        if let Some(m) = settings.get("ollama_model").and_then(|v| v.as_str()) {
-            cfg.llm.ollama.model = m.to_string();
-        }
-        if let Some(m) = settings.get("groq_model").and_then(|v| v.as_str()) {
-            cfg.llm.groq.model = m.to_string();
-        }
-        if let Some(m) = settings.get("chatgpt_model").and_then(|v| v.as_str()) {
-            cfg.llm.chatgpt.model = m.to_string();
-        }
-        if let Some(p) = settings.get("llm_provider").and_then(|v| v.as_str()) {
-            cfg.llm.provider = p.to_string();
-        }
+    if apply_llm_settings(cfg, store).is_err() {
+        cfg.llm.provider = "unknown, the settings could not be read".to_string();
     }
 }
 
-async fn providers(State(state): State<AppState>) -> Json<serde_json::Value> {
+async fn providers(State(state): State<AppState>) -> Response {
     let mut cfg = state.engine.config().clone();
     let store = state.engine.store();
-    overlay_llm_settings(&mut cfg, &store);
-    // The provider a start with no choice of its own would use.
-    if let Ok(settings) = store.all_settings() {
-        if let Some(p) = settings.get("default_provider").and_then(|v| v.as_str()) {
+    let read = off_runtime(move || {
+        apply_llm_settings(&mut cfg, &store)?;
+        // The provider a start with no choice of its own would use.
+        if let Some(p) = store
+            .all_settings()?
+            .get("default_provider")
+            .and_then(|v| v.as_str())
+        {
             cfg.stt.provider = p.to_string();
         }
-    }
-    let cfg = &cfg;
+        Ok(cfg)
+    })
+    .await;
+    let cfg = match &read {
+        Ok(cfg) => cfg,
+        Err(e) => return internal(e.to_string()),
+    };
     let data_root = state.engine.data_root();
     let statuses: Vec<_> = auricle_stt::provider_statuses(cfg, &data_root.join("models"))
         .iter()
@@ -711,7 +888,7 @@ async fn providers(State(state): State<AppState>) -> Json<serde_json::Value> {
         })
         .collect();
     let templates = auricle_llm::list_templates(&data_root.join("templates"));
-    Json(json!({"providers": statuses, "llm": llm, "templates": templates}))
+    Json(json!({"providers": statuses, "llm": llm, "templates": templates})).into_response()
 }
 
 /// GET /api/v1/llm/{provider}/models — the models a cloud LLM provider
@@ -751,7 +928,7 @@ async fn llm_models(State(state): State<AppState>, Path(provider): Path<String>)
     let Some(key) = auricle_core::secret_lookup(&groq.api_key_env) else {
         return conflict(&format!(
             "{} is not set (environment or credential store)",
-            groq.api_key_env
+            auricle_core::env_name_shown("llm.groq.api_key_env", &groq.api_key_env)
         ));
     };
     match auricle_llm::groq_chat_models(&groq.base_url, &key).await {
@@ -870,7 +1047,8 @@ async fn egress(State(state): State<AppState>, Query(q): Query<EgressQuery>) -> 
 
 /// GET /api/v1/diagnostics — build/runtime info plus recent crash records
 /// captured locally. Read-only; a user copies this into a bug report. No
-/// user content is ever included, and nothing is sent anywhere.
+/// user content is put in, though a crash message can quote a short piece of
+/// the text it crashed on. Nothing is sent anywhere.
 async fn diagnostics(State(state): State<AppState>) -> Response {
     let dir = state.engine.data_root();
     Json(json!({
@@ -894,18 +1072,21 @@ async fn summarize_session(
     let mut cfg = state.engine.config().clone();
     let template_name = body.template.unwrap_or_else(|| "minutes".to_string());
     let store = state.engine.store();
-    overlay_llm_settings(&mut cfg, &store);
-    // Precedence: request body > settings store > config file.
-    let provider_id = body.provider.unwrap_or_else(|| cfg.llm.provider.clone());
     let loaded = {
         let (store, id) = (store.clone(), id.clone());
-        off_runtime(move || Ok((store.get_session(&id)?, store.get_segments(&id)?))).await
+        off_runtime(move || {
+            apply_llm_settings(&mut cfg, &store)?;
+            Ok((cfg, store.get_session(&id)?, store.get_segments(&id)?))
+        })
+        .await
     };
-    let (session, segments) = match loaded {
-        Ok((Some(session), segments)) => (session, segments),
-        Ok((None, _)) => return not_found(&id),
+    let (cfg, session, segments) = match loaded {
+        Ok((cfg, Some(session), segments)) => (cfg, session, segments),
+        Ok((_, None, _)) => return not_found(&id),
         Err(e) => return internal(e.to_string()),
     };
+    // Precedence: request body > settings store > config file.
+    let provider_id = body.provider.unwrap_or_else(|| cfg.llm.provider.clone());
     if segments.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -1227,7 +1408,7 @@ async fn rename_session(
     Path(id): Path<String>,
     Json(body): Json<RenameBody>,
 ) -> Response {
-    let title = body.title.trim();
+    let title = body.title.trim().to_string();
     if title.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -1236,16 +1417,21 @@ async fn rename_session(
             .into_response();
     }
     let store = state.engine.store();
-    // A user-chosen name is permanent: clear the auto-title flag so the
-    // post-stop generator never overwrites it. Before the rename, not after:
-    // the generator writes only while the flag is set, so whichever way the
-    // two interleave, this name is the one left standing.
-    if let Ok(Some(session)) = store.get_session(&id) {
-        if session.meta["auto_title"] == serde_json::Value::Bool(true) {
-            let _ = store.set_session_meta(&id, "auto_title", &json!(false));
+    let (target, name) = (id.clone(), title.clone());
+    let renamed = off_runtime(move || {
+        // A user-chosen name is permanent: clear the auto-title flag so the
+        // post-stop generator never overwrites it. Before the rename, not
+        // after: the generator writes only while the flag is set, so whichever
+        // way the two interleave, this name is the one left standing.
+        if let Ok(Some(session)) = store.get_session(&target) {
+            if session.meta["auto_title"] == serde_json::Value::Bool(true) {
+                let _ = store.set_session_meta(&target, "auto_title", &json!(false));
+            }
         }
-    }
-    match store.rename_session(&id, title) {
+        store.rename_session(&target, &name)
+    })
+    .await;
+    match renamed {
         Ok(true) => Json(json!({"id": id, "title": title})).into_response(),
         Ok(false) => not_found(&id),
         Err(e) => internal(e.to_string()),
@@ -1353,7 +1539,9 @@ async fn session_audio(
         )
             .into_response();
     }
-    let session = match state.engine.store().get_session(&id) {
+    let store = state.engine.store();
+    let target = id.clone();
+    let session = match off_runtime(move || store.get_session(&target)).await {
         Ok(Some(s)) => s,
         Ok(None) => return not_found(&id),
         Err(e) => return internal(e.to_string()),
@@ -1462,7 +1650,8 @@ async fn export_session(
 }
 
 async fn get_settings(State(state): State<AppState>) -> Response {
-    match state.engine.store().all_settings() {
+    let store = state.engine.store();
+    match off_runtime(move || store.all_settings()).await {
         Ok(map) => Json(serde_json::Value::Object(map)).into_response(),
         Err(e) => internal(e.to_string()),
     }
@@ -1491,17 +1680,26 @@ async fn put_settings(
         )
             .into_response();
     }
-    // Decides whether dictated text goes to an LLM. Anything but a bool reads
-    // as off, so a "true" string must not look accepted.
-    if obj
-        .get("dictation_polish")
-        .is_some_and(|polish| !polish.is_boolean())
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "dictation_polish must be true or false"})),
-        )
-            .into_response();
+    // These decide what is redacted, kept and sent. Anything but a bool reads
+    // as never set, so a "true" string must not look accepted. Null does mean
+    // that, and is how a key config.toml also has goes back to the file's.
+    for (key, in_config) in [
+        ("dictation_polish", false),
+        ("redact_pii", false),
+        ("mcp_enabled", false),
+        ("retain_raw_audio", true),
+        ("use_gpu", true),
+    ] {
+        if obj
+            .get(key)
+            .is_some_and(|v| !(v.is_boolean() || in_config && v.is_null()))
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("{key} must be true or false")})),
+            )
+                .into_response();
+        }
     }
     // Ends up in a provider's URL, and a bad value would otherwise surface
     // only as a failed Start in the middle of someone's meeting.
@@ -1519,12 +1717,15 @@ async fn put_settings(
         }
     }
     let store = state.engine.store();
-    for (k, v) in obj {
-        if let Err(e) = store.set_setting(k, v) {
-            return internal(e.to_string());
+    let changes = obj.clone();
+    let saved = off_runtime(move || {
+        for (k, v) in &changes {
+            store.set_setting(k, v)?;
         }
-    }
-    match store.all_settings() {
+        store.all_settings()
+    })
+    .await;
+    match saved {
         Ok(map) => Json(serde_json::Value::Object(map)).into_response(),
         Err(e) => internal(e.to_string()),
     }
@@ -1602,11 +1803,63 @@ mod tests {
             "evil.com:4820",
             "192.168.1.10:4820",
             "127.0.0.1.evil.com", // rebinding-style tricks
+            "[::1].evil.com:4820",
+            "[::1]@evil.com",
+            "[::1",
+            "127.0.0.1:4820@evil.com",
+            "[::1]:evil.com",
+            "[::1]:4820.evil.com",
+            "127.0.0.1:4820.evil.com",
+            "localhost:evil.com",
             "[2001:db8::1]:4820",
             "",
         ] {
             assert!(!authority_is_loopback(bad), "{bad} must not be loopback");
         }
+    }
+
+    /// A task that has started runs to its end, so the ones whose callers have
+    /// gone must not have started.
+    #[tokio::test]
+    async fn store_work_nobody_waits_for_any_more_is_not_done() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let (free, ran) = (Arc::new(AtomicBool::new(false)), Arc::default());
+        let callers: Vec<_> = (0..50)
+            .map(|_| {
+                let (free, ran): (Arc<AtomicBool>, Arc<AtomicUsize>) =
+                    (free.clone(), Arc::clone(&ran));
+                tokio::spawn(off_runtime(move || {
+                    ran.fetch_add(1, Ordering::SeqCst);
+                    while !free.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Ok(())
+                }))
+            })
+            .collect();
+        while ran.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for caller in &callers {
+            caller.abort();
+        }
+        for caller in callers {
+            let _ = caller.await;
+        }
+        free.store(true, Ordering::SeqCst);
+
+        // Behind everything still in the queue.
+        off_runtime(|| Ok(())).await.unwrap();
+        assert!(ran.load(Ordering::SeqCst) <= STORE_TASKS);
+    }
+
+    #[test]
+    fn a_short_token_is_warned_about_and_never_shown() {
+        let warning = short_token_warning("AURICLE_TOKEN", "hunter2").unwrap();
+        assert!(warning.contains("AURICLE_TOKEN"), "{warning}");
+        assert!(!warning.contains("hunter2"), "{warning}");
+        assert!(short_token_warning("AURICLE_TOKEN", &"x".repeat(16)).is_none());
     }
 
     #[test]

@@ -178,8 +178,8 @@ export function Onboarding({ onDone }: { onDone: () => void }) {
               >
                 <span className="choice-title">On this machine</span>
                 <span className="dim">
-                  Nothing leaves this computer. Transcription works as installed, and its speech
-                  model downloads the first time you record. Summaries and answers need Ollama, a
+                  Your audio stays on this computer. Transcription works as installed, and its
+                  speech model downloads the first time you record. Summaries and answers need Ollama, a
                   free app you install yourself. Slower on modest processors.
                 </span>
               </button>
@@ -243,7 +243,7 @@ export function Onboarding({ onDone }: { onDone: () => void }) {
                 ? 'Deepgram and Groq will transcribe and summarize. You can add keys at any time in Settings.'
                 : ollamaMissing
                   ? 'Whisper will transcribe here, and nothing leaves this computer.'
-                  : 'Whisper and Ollama will transcribe and summarize here, and nothing leaves this computer.'}{' '}
+                  : 'Whisper will transcribe here, and your audio stays on this computer. Ollama will write summaries and answers.'}{' '}
               Press Start recording when your next meeting begins.
             </p>
             {mode === 'local' && ollamaMissing && (

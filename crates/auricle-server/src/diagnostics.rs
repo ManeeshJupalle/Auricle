@@ -5,8 +5,9 @@
 //! panic — including panics in spawned tasks, which tokio catches but the
 //! hook still sees. This is **local only**: nothing is ever sent anywhere.
 //! `GET /api/v1/diagnostics` exposes recent records + system info so a user
-//! can copy a bundle into a bug report on their own terms. No user content
-//! (transcripts, prompts, audio) is included — only code-level crash data.
+//! can copy a bundle into a bug report on their own terms. It is code-level
+//! crash data: no transcript, prompt or audio is put in, though a crash
+//! message can quote a short piece of the text it crashed on.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

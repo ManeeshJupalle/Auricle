@@ -7,6 +7,7 @@ import type { ProviderInfo, SearchMatch } from './types';
 import {
   agoWord,
   daysAgo,
+  deviceLostLine,
   downloadLine,
   gpuTurnedOffNote,
   providerName,
@@ -14,9 +15,12 @@ import {
   retranscribedLine,
   ollamaPlace,
   providerWhere,
+  savedDeviceLostLine,
   templateName,
   transcriptionStoppedLine,
+  unsavedLine,
   withoutRepeatedTitle,
+  wordsMissingLine,
 } from './words';
 
 describe('gpuTurnedOffNote', () => {
@@ -72,6 +76,65 @@ describe('transcriptionStoppedLine', () => {
   });
 });
 
+describe('lost devices', () => {
+  const mic = { at_ms: 602_000, message: 'the microphone was unplugged' };
+  const loopback = { at_ms: 604_000, message: 'the output is gone.' };
+
+  it('says which side is gone while the meeting runs', () => {
+    expect(deviceLostLine({ mic })).toBe(
+      'Audio device lost: the microphone was unplugged. Reconnect it, then stop and start a new ' +
+        'recording to capture that side again.',
+    );
+    expect(deviceLostLine({ loopback })).toContain('lost: System audio: the output is gone. Rec');
+  });
+
+  it('says that nothing may be recorded once both are gone', () => {
+    const line = deviceLostLine({ mic, loopback });
+    expect(line).toMatch(/^Both audio devices lost: the microphone was unplugged\. System audio: /);
+    expect(line).toContain('Auricle may be recording nothing now.');
+  });
+
+  it('says from when each side may be missing, once the meeting is over', () => {
+    const at = (ms: number) => `${ms / 1000}s`;
+    expect(savedDeviceLostLine({ mic, loopback }, at)).toBe(
+      'The microphone was lost at 602s: the microphone was unplugged. Your side may be missing ' +
+        'from there on. System audio was lost at 604s: the output is gone. Their side may be ' +
+        'missing from there on.',
+    );
+  });
+});
+
+describe('wordsMissingLine', () => {
+  const clean = { capture_ms: 0, stt_chunks: 0, stt_finals: 0 };
+
+  it('says whose words may be missing', () => {
+    expect(wordsMissingLine({ mic: { ...clean, stt_chunks: 2, stt_finals: 2 } })).toContain(
+      'missing from your side',
+    );
+    expect(wordsMissingLine({ loopback: { ...clean, capture_ms: 250 } })).toContain(
+      'missing from their side',
+    );
+    expect(
+      wordsMissingLine({ mic: { ...clean, capture_ms: 1 }, loopback: { ...clean, stt_finals: 1 } }),
+    ).toContain('missing from both sides');
+  });
+
+  it('says nothing when no words were lost', () => {
+    expect(wordsMissingLine(undefined)).toBeNull();
+    expect(wordsMissingLine({ mic: clean })).toBeNull();
+    // Live previews skipped, and repeats left out: the transcript is whole.
+    expect(wordsMissingLine({ mic: { ...clean, stt_chunks: 9 }, bleed_finals: 3 })).toBeNull();
+  });
+});
+
+describe('unsavedLine', () => {
+  it('counts the lines', () => {
+    expect(unsavedLine(1)).toMatch(/^1 line of this transcript is not saved\./);
+    expect(unsavedLine(3)).toMatch(/^3 lines of this transcript are not saved\./);
+    expect(unsavedLine()).toMatch(/^Some lines of this transcript are not saved\./);
+  });
+});
+
 describe('providerName', () => {
   it('names the providers people know', () => {
     expect(providerName('whisper-local')).toBe('Whisper');
@@ -101,6 +164,10 @@ describe('providerPlace', () => {
   it('knows which side of the line each provider is on', () => {
     expect(providerPlace('whisper-local')).toBe('local');
     expect(providerPlace('deepgram')).toBe('cloud');
+  });
+
+  it('makes no claim about Ollama, which has cloud models too', () => {
+    expect(providerPlace('ollama')).toBeUndefined();
   });
 
   it('makes no claim about a provider it does not know', () => {
@@ -151,6 +218,16 @@ describe('withoutRepeatedTitle', () => {
 
   it('leaves a summary with no heading alone', () => {
     expect(withoutRepeatedTitle('Decided.', title)).toBe('Decided.');
+  });
+
+  it('is not slowed down by a heading padded with spaces', () => {
+    const pad = ' '.repeat(5000);
+    const started = performance.now();
+    for (const br of ['\u2028', '\r', '\n']) {
+      const summary = `#${pad}x${pad}${br}y`;
+      expect(withoutRepeatedTitle(summary, title)).toBe(summary);
+    }
+    expect(performance.now() - started).toBeLessThan(500);
   });
 });
 

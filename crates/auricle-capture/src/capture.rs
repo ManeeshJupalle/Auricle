@@ -190,10 +190,17 @@ fn is_fatal(kind: cpal::ErrorKind) -> bool {
     !matches!(kind, DeviceChanged | Xrun | RealtimeDenied)
 }
 
+/// cpal 0.18.2 reports a changed default device as `StreamInvalidated`, though
+/// the stream runs on. That notice is the only `StreamInvalidated` it sends
+/// without a message. Not needed once cpal is back to `DeviceChanged` for it.
+fn is_default_change(e: &cpal::Error) -> bool {
+    e.kind() == cpal::ErrorKind::StreamInvalidated && e.message().is_none()
+}
+
 /// Keep the first fatal error, ignoring notices from a stream that is still
 /// running: they would read as a lost device and mask a later real error.
 fn record_stream_error(slot: &Mutex<Option<String>>, e: &cpal::Error) {
-    if !is_fatal(e.kind()) {
+    if !is_fatal(e.kind()) || is_default_change(e) {
         return;
     }
     if let Ok(mut guard) = slot.lock() {
@@ -234,6 +241,23 @@ mod tests {
         let slot = Mutex::new(None);
         record_stream_error(&slot, &cpal::Error::new(ErrorKind::DeviceChanged));
         assert_eq!(*slot.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn a_new_default_device_is_not_a_lost_one() {
+        let slot = Mutex::new(None);
+        record_stream_error(&slot, &cpal::Error::new(ErrorKind::StreamInvalidated));
+        assert_eq!(*slot.lock().unwrap(), None);
+
+        // A stream that really went away says why.
+        record_stream_error(
+            &slot,
+            &cpal::Error::with_message(ErrorKind::StreamInvalidated, "resources invalidated"),
+        );
+        assert_eq!(
+            slot.lock().unwrap().as_deref(),
+            Some("resources invalidated")
+        );
     }
 
     #[test]

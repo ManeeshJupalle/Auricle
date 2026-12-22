@@ -1299,7 +1299,8 @@ input[type='search']::-webkit-search-cancel-button {
   min-height: 0;
   display: grid;
   grid-template-columns: var(--tape-w) minmax(0, 1fr);
-  grid-template-rows: auto auto auto minmax(0, 1fr);
+  /* The header, a row for each banner a meeting can show at once, the text. */
+  grid-template-rows: auto repeat(6, auto) minmax(0, 1fr);
 }
 
 .session-view > *,
@@ -1310,7 +1311,7 @@ input[type='search']::-webkit-search-cancel-button {
 
 .session-tape {
   grid-column: 1 !important;
-  grid-row: 1 / 5;
+  grid-row: 1 / -1;
 }
 
 .session-header {
@@ -1525,7 +1526,7 @@ input[type='search']::-webkit-search-cancel-button {
 
 .doc-wrap {
   position: relative;
-  grid-row: 4;
+  grid-row: -2;
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -1865,7 +1866,7 @@ input[type='range']::-moz-range-thumb {
 /* ---------- summaries and asks ---------- */
 
 .summary-pane {
-  grid-row: 4;
+  grid-row: -2;
   display: flex;
   flex-direction: column;
   min-height: 0;

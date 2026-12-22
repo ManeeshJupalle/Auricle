@@ -56,6 +56,8 @@ on and does not trust the browser.
   higher-integrity window; text that lands in Windows clipboard history or
   cloud clipboard sync; a clipboard restored over something the user copied
   since; dictated words reaching a meeting transcript, an ask, or an MCP agent.
+  The check is per window: a move to another tab or field inside one isn't
+  noticed, and that is documented, not a vulnerability.
 
 Also in scope: the overlay's webview and its CSP, the updater's signature
 check, and anything that lets a meeting's "Them" side (whose words anyone on
@@ -67,8 +69,28 @@ shouldn't.
 - Other processes running as you on the same machine. They can use the whole
   API on loopback by design, and the database and retained audio are ordinary
   files under `%LOCALAPPDATA%\auricle` (see the trust model).
+- Other Windows accounts signed in on the same machine. While your engine runs
+  they can use the whole API too: read meetings, record, read the screen, and
+  change settings. They can also answer on its port while it isn't running. The
+  overlay refuses a program of another account there; other clients don't
+  check. This is a known gap, described in the trust model.
 - What a cloud provider or an MCP client does with data after you chose to send
   it there.
 - The unsigned installer's SmartScreen prompt (a known gap, in
   [RELEASING.md](RELEASING.md)).
 - Reports from automated scanners with no demonstrated impact.
+
+## A prebuilt library in the engine
+
+`auricle.exe` links a prebuilt copy of Microsoft's ONNX Runtime 1.22.0, which
+runs the speech detector. It isn't built from source here. The `ort-sys` crate
+downloads it when the engine is built, from
+
+`https://cdn.pyke.io/0/pyke:ort-rs/ms@1.22.0/x86_64-pc-windows-msvc.tgz`
+
+and stops the build unless its SHA-256 is
+
+`540D19B3379FDA6FB8F7280D8C15EFDE20ED225A67A357A6DAE38C4300FE190D`
+
+That catches a file changed since. It doesn't show what the file was built from:
+for that, you trust the crate's maintainers.

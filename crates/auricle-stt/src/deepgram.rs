@@ -25,17 +25,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use auricle_core::{AudioChunk, ChannelId, DeepgramConfig, Error, Result, Segment, SttEvent};
+use auricle_core::{
+    AudioChunk, ChannelId, ChunkKind, DeepgramConfig, Error, Result, Segment, SttEvent,
+};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{self, Message};
 
 use crate::language::{deepgram_language, validate_language};
 use crate::queue::{enqueue_with_shed, DropCounts, ShedReporter};
-use crate::{SessionCfg, SttDrops, SttKind, SttProvider, SttSession};
+use crate::{cut_text, SessionCfg, SttDrops, SttKind, SttProvider, SttSession, MAX_TEXT_BYTES};
 
 const DEEPGRAM_URL: &str = "wss://api.deepgram.com";
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
@@ -73,6 +76,15 @@ const NO_FRAME_TIMEOUT: Duration = if cfg!(test) {
     Duration::from_secs(1)
 } else {
     Duration::from_secs(8)
+};
+/// How long the server may take to finish, from the first CloseStream on. The
+/// frame timeout above never runs out on one that keeps sending. Room for the
+/// minutes of audio an outage can leave to the end, but inside the two minutes
+/// the engine gives a stop.
+const DRAIN_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_secs(4)
+} else {
+    Duration::from_secs(100)
 };
 /// How long after the last audio to ask the server for what it holds. Longer
 /// than the ~1 s between chunks of a span still in progress, so an utterance
@@ -269,7 +281,7 @@ impl ReplayBuffer {
 /// for empty transcripts (frequent in real captures).
 pub(crate) fn results_to_event(r: &DgResults, map: &FedMap) -> Option<SttEvent> {
     let alt = r.alternatives_first()?;
-    let text = alt.transcript.trim();
+    let text = cut_text(alt.transcript.trim(), MAX_TEXT_BYTES);
     if text.is_empty() {
         return None;
     }
@@ -310,7 +322,7 @@ impl DeepgramProvider {
         let api_key = auricle_core::secret_lookup(&cfg.api_key_env).ok_or_else(|| {
             Error::Stt(format!(
                 "deepgram API key {} is not set (environment or credential store)",
-                cfg.api_key_env
+                auricle_core::env_name_shown("stt.deepgram.api_key_env", &cfg.api_key_env)
             ))
         })?;
         Ok(DeepgramProvider {
@@ -412,10 +424,10 @@ impl SttSession for DeepgramSession {
         // Dropping the sender signals the worker to close the stream and
         // drain remaining results.
         self.cmd_tx.take();
-        if let Some(worker) = self.worker.take() {
-            worker
-                .await
-                .map_err(|e| Error::Stt(format!("deepgram worker panicked: {e}")))?;
+        if let Some(worker) = self.worker.as_mut() {
+            let ended = worker.await;
+            self.worker = None;
+            ended.map_err(|e| Error::Stt(format!("deepgram worker panicked: {e}")))?;
         }
         Ok(self.finals.lock().unwrap().clone())
     }
@@ -425,8 +437,8 @@ impl SttSession for DeepgramSession {
     }
 }
 
-/// Dropped without `finish` (a cancel), the session ends its worker: left
-/// alone, the closed channel would read as a stop and send what is still
+/// Dropped before `finish` came back (a cancel), the session ends its worker:
+/// left alone, the closed channel would read as a stop and send what is still
 /// queued, or buffered from an outage, before closing the stream.
 impl Drop for DeepgramSession {
     fn drop(&mut self) {
@@ -563,6 +575,9 @@ fn report_undelivered(
     for chunk in pending {
         dropped.lost(chunk.kind);
     }
+    if !replay.fed.is_empty() {
+        dropped.failed(ChunkKind::Final);
+    }
     if !pending.is_empty() || !replay.fed.is_empty() {
         let _ = ev_tx.send(SttEvent::Error(format!(
             "deepgram: {} unsent chunk(s) and {:.1} s of unfinalized audio undelivered",
@@ -590,6 +605,8 @@ async fn worker_loop(
     // One more connection is worth trying to deliver the tail at session
     // end; beyond that the stop must not wait.
     let mut tail_attempted = false;
+    // When to stop waiting for the server to finish, once it was asked to.
+    let mut drain_by: Option<Instant> = None;
     // The watchdog gave up on a connection with audio unanswered, so the next
     // one is that audio's second and last chance.
     let mut retrying_unanswered = false;
@@ -648,6 +665,7 @@ async fn worker_loop(
         let mut finalize_at: Option<Instant> = None;
 
         if replay.evicted_ms > 0 {
+            dropped.failed(ChunkKind::Final);
             let _ = ev_tx.send(SttEvent::Error(format!(
                 "deepgram: about {:.1} s of audio from before the disconnect was past the \
                  replay window and is lost",
@@ -689,6 +707,7 @@ async fn worker_loop(
         if finishing {
             let _ = send_ws(&mut sink, Message::Text(CLOSE_STREAM.into())).await;
             unanswered_since.get_or_insert_with(Instant::now);
+            drain_by.get_or_insert_with(|| Instant::now() + DRAIN_TIMEOUT);
         }
 
         let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
@@ -728,8 +747,15 @@ async fn worker_loop(
                                 continue 'outer;
                             }
                             unanswered_since.get_or_insert_with(Instant::now);
+                            drain_by.get_or_insert_with(|| Instant::now() + DRAIN_TIMEOUT);
                         }
                     }
+                }
+                _ = tokio::time::sleep_until(drain_by.unwrap_or_else(Instant::now)),
+                    if drain_by.is_some() =>
+                {
+                    report_undelivered(&ev_tx, &pending, &replay, &dropped);
+                    return;
                 }
                 msg = stream.next() => {
                     match msg {
@@ -767,6 +793,16 @@ async fn worker_loop(
                         }
                         Some(Ok(Message::Close(frame))) => {
                             if finishing {
+                                // The real server's last finals reach the end
+                                // of the audio, give or take rounding.
+                                if replay.span_ms() + replay.evicted_ms <= SEAM_THRESHOLD_MS {
+                                    return;
+                                }
+                                // An error is worth the tail's one retry.
+                                if frame.is_some_and(|f| f.code != CloseCode::Normal) {
+                                    continue 'outer;
+                                }
+                                report_undelivered(&ev_tx, &pending, &replay, &dropped);
                                 return;
                             }
                             let reason = frame
@@ -831,6 +867,7 @@ async fn worker_loop(
                     if stale_at.is_some() =>
                 {
                     if retrying_unanswered {
+                        dropped.failed(ChunkKind::Final);
                         // Every send of this audio is billed, and it has now
                         // gone unanswered on two connections.
                         let _ = ev_tx.send(SttEvent::Error(format!(
@@ -886,12 +923,12 @@ async fn send_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use auricle_core::ChunkKind;
     use auricle_pipeline::{Assembler, PipelineEvent};
     use std::io::{Read as _, Write as _};
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicU32, Ordering};
     use tokio::net::{TcpListener, TcpStream};
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
     use tokio_tungstenite::WebSocketStream;
 
     fn chunk(t_start_ms: u64, ms: u64) -> AudioChunk {
@@ -1211,7 +1248,153 @@ mod tests {
             2,
             "sent, replayed once"
         );
+        assert_eq!(session.drops().finals, 1, "on record as lost");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn audio_past_the_replay_window_at_a_disconnect_is_on_record_as_lost() {
+        let (listener, addr) = bound().await;
+        let fed_s = REPLAY_WINDOW_MS / 1000 + 2;
+        let server = tokio::spawn(async move {
+            let mut ws = accept(&listener).await;
+            for _ in 0..fed_s {
+                next_audio(&mut ws).await;
+            }
+            drop(ws); // no close handshake: the connection just dies
+
+            let mut ws = accept(&listener).await;
+            next_audio(&mut ws).await;
+            let replayed_s = REPLAY_WINDOW_MS as f64 / 1000.0;
+            ws.send(final_frame(0.0, replayed_s, "the rest"))
+                .await
+                .unwrap();
+            close_on_request(&mut ws).await;
+        });
+
+        let mut session = open_session(addr).await;
+        for second in 0..fed_s {
+            session.feed(chunk(second * 1000, 1000)).await.unwrap();
+        }
+        assert_eq!(next_final(&mut session).await.text, "the rest");
+        session.finish().await.unwrap();
+        server.await.unwrap();
+        assert_eq!(session.drops().finals, 1, "{:?}", session.drops());
+    }
+
+    /// Every frame restarts the no-frame watch, so that alone would let a
+    /// server that keeps talking hold a stop for good.
+    #[tokio::test]
+    async fn a_server_that_never_finishes_cannot_hold_a_stop() {
+        let (listener, addr) = bound().await;
+        let server = tokio::spawn(async move {
+            let mut ws = accept(&listener).await;
+            next_audio(&mut ws).await;
+            let empty = serde_json::json!({
+                "type": "Results", "start": 0.0, "duration": 0.1,
+                "is_final": false, "speech_final": false,
+                "channel": {"alternatives": [{"transcript": "", "confidence": 0.0}]}
+            });
+            while ws
+                .send(Message::Text(empty.to_string().into()))
+                .await
+                .is_ok()
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+
+        let mut session = open_session(addr).await;
+        session.feed(ramp(1000, 1000)).await.unwrap();
+        tokio::time::timeout(DRAIN_TIMEOUT * 3, session.finish())
+            .await
+            .expect("stop must not hang")
+            .unwrap();
+        assert_eq!(session.drops().finals, 1, "the audio got no final");
+        server.await.unwrap();
+    }
+
+    /// Take the audio and the CloseStream, then close with `frame` and not one
+    /// result.
+    async fn close_unanswered(ws: &mut WebSocketStream<TcpStream>, frame: Option<CloseFrame>) {
+        next_audio(ws).await;
+        while let Some(Ok(message)) = ws.next().await {
+            if matches!(&message, Message::Text(t) if t.as_str() == CLOSE_STREAM) {
+                ws.close(frame.clone()).await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_error_close_during_a_stop_gets_the_tail_one_retry() {
+        let failed = CloseFrame {
+            code: CloseCode::Error,
+            reason: "NET-0000".into(),
+        };
+        // The retry is answered, and then it isn't.
+        for answered in [true, false] {
+            let (listener, addr) = bound().await;
+            let failed = failed.clone();
+            let server = tokio::spawn(async move {
+                let mut ws = accept(&listener).await;
+                close_unanswered(&mut ws, Some(failed.clone())).await;
+                let mut ws = accept(&listener).await;
+                if answered {
+                    next_audio(&mut ws).await;
+                    ws.send(final_frame(0.0, 1.0, "the tail")).await.unwrap();
+                    close_on_request(&mut ws).await;
+                } else {
+                    close_unanswered(&mut ws, Some(failed)).await;
+                }
+            });
+
+            let mut session = open_session(addr).await;
+            session.feed(ramp(1000, 1000)).await.unwrap();
+            let finals = session.finish().await.unwrap();
+            assert_eq!(finals.len(), answered as usize, "{finals:?}");
+            assert_eq!(session.drops().finals, !answered as u64);
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn audio_a_normal_close_leaves_unanswered_is_on_record_as_lost() {
+        for (covered_s, lost) in [(0.0, 1), (0.5, 1), (0.999, 0)] {
+            let (listener, addr) = bound().await;
+            let server = tokio::spawn(async move {
+                let mut ws = accept(&listener).await;
+                if covered_s > 0.0 {
+                    next_audio(&mut ws).await;
+                    let heard = final_frame(0.0, covered_s, "heard");
+                    ws.send(heard).await.unwrap();
+                }
+                close_on_request(&mut ws).await;
+            });
+
+            let mut session = open_session(addr).await;
+            session.feed(ramp(1000, 1000)).await.unwrap();
+            session.finish().await.unwrap();
+            server.await.unwrap();
+            assert_eq!(session.drops().finals, lost, "{covered_s} s of 1 s");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_dropped_while_finishing_ends_its_worker() {
+        let (listener, addr) = bound().await;
+        let mut session = open_session(addr).await;
+        session.feed(chunk(0, 1000)).await.unwrap();
+        // Takes the audio and never answers, so the stop is left waiting and
+        // would send that audio again on a second connection.
+        let mut held = accept(&listener).await;
+        next_audio(&mut held).await;
+
+        let finished = tokio::time::timeout(Duration::from_millis(100), session.finish()).await;
+        assert!(finished.is_err(), "still waiting for the server");
+        drop(session);
+
+        let reconnected = tokio::time::timeout(NO_FRAME_TIMEOUT * 3, listener.accept()).await;
+        assert!(reconnected.is_err(), "the worker outlived its session");
     }
 
     #[tokio::test]
@@ -1790,6 +1973,24 @@ mod tests {
             results_to_event(&r, &map),
             Some(SttEvent::Final(_))
         ));
+    }
+
+    #[test]
+    fn a_transcript_past_the_limit_is_cut_on_a_character() {
+        let mut map = FedMap::default();
+        map.record(0, 5.0, ChannelId::Loopback);
+        let Message::Text(frame) = final_frame(0.0, 5.0, &"会".repeat(MAX_TEXT_BYTES)) else {
+            unreachable!()
+        };
+        let Ok(DgFrame::Results(r)) = serde_json::from_str(&frame) else {
+            unreachable!()
+        };
+        match results_to_event(&r, &map) {
+            Some(SttEvent::Final(seg)) => {
+                assert_eq!(seg.text, "会".repeat(MAX_TEXT_BYTES / 3));
+            }
+            other => panic!("expected a final, got {other:?}"),
+        }
     }
 
     #[test]

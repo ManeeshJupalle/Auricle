@@ -187,17 +187,17 @@ impl SttSession for WhisperSession {
 
     async fn finish(&mut self) -> Result<Vec<Segment>> {
         self.shared.close();
-        if let Some(worker) = self.worker.take() {
-            worker
-                .await
-                .map_err(|e| Error::Stt(format!("whisper worker panicked: {e}")))?;
+        if let Some(worker) = self.worker.as_mut() {
+            let ended = worker.await;
+            self.worker = None;
+            ended.map_err(|e| Error::Stt(format!("whisper worker panicked: {e}")))?;
         }
         let finals = self.shared.finals.lock().unwrap().clone();
         Ok(finals)
     }
 
     fn drops(&self) -> SttDrops {
-        self.shared.dropped.totals()
+        self.shared.drops()
     }
 
     fn backlog(&self) -> usize {
@@ -205,10 +205,10 @@ impl SttSession for WhisperSession {
     }
 }
 
-/// A session dropped without `finish` (a start that failed after opening it,
-/// or a run that was stopped) must not leave its worker parked forever,
-/// holding whisper state, nor decoding what it still holds: nobody is left to
-/// read the text. A worker `finish` took is left to wind down on its own.
+/// A session dropped before `finish` came back (a start that failed after
+/// opening it, or a run that was stopped) must not leave its worker parked
+/// forever, holding whisper state, nor decoding what it still holds: nobody is
+/// left to read the text.
 impl Drop for WhisperSession {
     fn drop(&mut self) {
         self.shared.close();
@@ -281,6 +281,7 @@ async fn worker_loop(
 
         let (returned_state, chunk, outcome) = match result {
             Ok(v) => v,
+            // The chunk stays in hand, and is counted with the ones queued.
             Err(e) => {
                 let _ = tx.send(SttEvent::Error(format!("inference task failed: {e}")));
                 return;
@@ -318,6 +319,7 @@ async fn worker_loop(
             }
             Ok(None) => {} // nothing but silence/noise annotations
             Err(e) => {
+                shared.dropped.failed(chunk.kind);
                 let _ = tx.send(SttEvent::Error(e.to_string()));
             }
         }
@@ -569,5 +571,27 @@ mod tests {
         })
         .await
         .expect("worker exits after the session is dropped");
+    }
+
+    #[tokio::test]
+    async fn a_session_dropped_while_finishing_leaves_nothing_to_decode() {
+        let shared = Arc::new(SharedQueue::new());
+        shared.push(crate::queue::tests::chunk(ChunkKind::Final, 0));
+        let (_tx, rx) = mpsc::unbounded_channel();
+        // Stands in for a worker still busy with an earlier final.
+        let worker = tokio::spawn(std::future::pending::<()>());
+        let busy = worker.abort_handle();
+        let mut session = WhisperSession {
+            shared: shared.clone(),
+            events: rx,
+            worker: Some(worker),
+        };
+
+        let finished = tokio::time::timeout(Duration::from_millis(50), session.finish()).await;
+        assert!(finished.is_err(), "the worker is busy");
+        drop(session);
+
+        assert!(shared.next_chunk().is_none());
+        busy.abort();
     }
 }

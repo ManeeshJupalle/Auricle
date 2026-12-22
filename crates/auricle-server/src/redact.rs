@@ -26,9 +26,13 @@ struct Pattern {
 // patterns run before broad ones (phone is the most false-positive-prone, so
 // it runs last).
 static PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
+    // `\b` alone sees no boundary between a Chinese, Japanese, Korean or Thai
+    // letter and an ASCII one, and those are written with no space between. An
+    // ASCII `\b` alone sees none beside a digit of another script, which `\d`
+    // takes. So either will do.
     let p = |label, re: &str, valid| Pattern {
         label,
-        re: Regex::new(re).expect("valid redaction pattern"),
+        re: Regex::new(&re.replace(r"\b", r"(?:\b|(?-u:\b))")).expect("valid redaction pattern"),
         valid,
     };
     vec![
@@ -108,11 +112,24 @@ pub fn redact(text: &str) -> String {
 /// said right next to a card (its CVV, a room number) widen it, and a Luhn
 /// check of the whole span would wave the card through. Test every run of
 /// whole digit groups instead; a span with no separators is one group, so an
-/// ordinary long number still gets exactly one check.
+/// ordinary long number still gets exactly one check. No run goes on past the
+/// longest card: the span has no limit, and trying every run of thousands of
+/// digits takes minutes.
 fn card_ok(s: &str) -> bool {
     let groups: Vec<&str> = s.split([' ', '-']).collect();
-    (0..groups.len())
-        .any(|start| (start + 1..=groups.len()).any(|end| luhn_ok(&groups[start..end].concat())))
+    (0..groups.len()).any(|start| {
+        let mut run = String::new();
+        for group in &groups[start..] {
+            run.push_str(group);
+            if luhn_ok(&run) {
+                return true;
+            }
+            if run.chars().count() > MAX_CARD_DIGITS {
+                break;
+            }
+        }
+        false
+    })
 }
 
 /// True when a number written as a list, with commas or dots, is a card. One
@@ -130,11 +147,14 @@ fn listed_card_ok(s: &str) -> bool {
     issued && luhn_ok(&digits)
 }
 
+/// The longest card number.
+const MAX_CARD_DIGITS: usize = 19;
+
 /// Luhn checksum over the digits of `s` (13–19 of them), the standard
 /// credit-card validity test — keeps plain long numbers from matching.
 fn luhn_ok(s: &str) -> bool {
     let digits: Vec<u32> = s.chars().filter_map(|c| c.to_digit(10)).collect();
-    if !(13..=19).contains(&digits.len()) {
+    if !(13..=MAX_CARD_DIGITS).contains(&digits.len()) {
         return false;
     }
     let mut sum = 0u32;
@@ -232,6 +252,43 @@ mod tests {
         assert_eq!(redact("ssn 123 45 6789 ok"), "ssn [ssn] ok");
         assert_eq!(redact("call +44 20 7946 0958 now"), "call [phone] now");
         assert_eq!(redact("call +91 98765 43210"), "call [phone]");
+    }
+
+    #[test]
+    fn redacts_pii_written_against_a_script_without_spaces() {
+        for (text, redacted) in [
+            ("我的邮箱是john@example.com谢谢", "我的邮箱是[email]谢谢"),
+            ("电话是415-555-0132，谢谢", "电话是[phone]，谢谢"),
+            ("卡号是4111 1111 1111 1111", "卡号是[card]"),
+            ("社保号是123-45-6789", "社保号是[ssn]"),
+            ("服务器是192.168.0.1吗", "服务器是[ip]吗"),
+            ("密钥是sk-abcdefghij0123456789XYZ", "密钥是[secret]"),
+            ("電話は+81 90 1234 5678です", "電話は[phone]です"),
+            ("メールはjohn@example.comです", "メールは[email]です"),
+            ("이메일은 john@example.com입니다", "이메일은 [email]입니다"),
+            ("อีเมลjohn@example.comครับ", "อีเมล[email]ครับ"),
+        ] {
+            assert_eq!(redact(text), redacted);
+        }
+    }
+
+    #[test]
+    fn redacts_numbers_in_other_scripts_digits() {
+        assert_eq!(redact("फोन ४१५-५५५-०१३२ है"), "फोन [phone] है");
+        assert_eq!(
+            redact("電話 ４１５-５５５-０１３２ です"),
+            "電話 [phone] です"
+        );
+        assert_eq!(redact("رقم ١٢٣-٤٥-٦٧٨٩ هنا"), "رقم [ssn] هنا");
+    }
+
+    #[test]
+    fn a_long_run_of_digits_is_checked_in_time() {
+        let started = std::time::Instant::now();
+        let digits = vec!["1"; 3_000].join(" ");
+        assert_eq!(redact(&digits), digits, "no card in it");
+        assert_eq!(redact(&format!("{digits} 4111 1111 1111 1111")), "[card]");
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
     }
 
     #[test]

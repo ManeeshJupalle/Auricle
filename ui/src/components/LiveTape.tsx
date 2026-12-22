@@ -21,7 +21,7 @@ function level(rms: number): number {
  * It is an instrument, not a decoration: a You side that never moves during a
  * call means the microphone is dead.
  */
-function Pen({ lost }: { lost: string | undefined }) {
+function Pen({ lost }: { lost: string[] }) {
   const them = useRef<HTMLElement>(null);
   const you = useRef<HTMLElement>(null);
 
@@ -43,8 +43,8 @@ function Pen({ lost }: { lost: string | undefined }) {
 
   return (
     <div className="map-pen" aria-hidden="true">
-      {lost !== 'loopback' && <i className="them" ref={them} />}
-      {lost !== 'mic' && <i className="you" ref={you} />}
+      {!lost.includes('loopback') && <i className="them" ref={them} />}
+      {!lost.includes('mic') && <i className="you" ref={you} />}
     </div>
   );
 }
@@ -63,12 +63,11 @@ export function LiveTape({
   showPen: boolean;
   onPick: (turn: MapTurn) => void;
 }) {
-  const [tape, setTape] = useState<{ turns: MapTurn[]; durationMs: number; lost?: MapHit }>({
+  const [tape, setTape] = useState<{ turns: MapTurn[]; durationMs: number; lost: MapHit[] }>({
     turns: [],
     durationMs: 0,
+    lost: [],
   });
-  // The event carries no time, so this is when the tape first heard of it.
-  const lostAt = useRef<MapHit | undefined>(undefined);
 
   useEffect(() => {
     const read = () => {
@@ -76,16 +75,10 @@ export function LiveTape({
       const mapped = buildMapTurns(turnOrder, turns, rows);
       const elapsed = liveStartedAtMs === null ? 0 : Date.now() - liveStartedAtMs;
       const reached = mapped[mapped.length - 1]?.endMs ?? 0;
-      if (deviceLost && !lostAt.current) {
-        lostAt.current = {
-          ms: Math.max(elapsed, reached),
-          channel: deviceLost.startsWith('mic') ? 'mic' : 'loopback',
-        };
-      }
       setTape({
         turns: mapped,
         durationMs: Math.max(elapsed, reached, MIN_TRACK_MS),
-        lost: lostAt.current,
+        lost: Object.entries(deviceLost).map(([channel, d]) => ({ ms: d.at_ms, channel })),
       });
     };
     read();
@@ -101,7 +94,7 @@ export function LiveTape({
         onPick={onPick}
         lost={tape.lost}
       />
-      {showPen && <Pen lost={tape.lost?.channel} />}
+      {showPen && <Pen lost={tape.lost.map((l) => l.channel)} />}
     </>
   );
 }

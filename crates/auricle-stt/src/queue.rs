@@ -21,7 +21,7 @@ pub(crate) const QUEUE_CAP: usize = 8;
 /// is behind, and a partial would only be stale by the time it ran.
 const MAX_FINALS_AHEAD: usize = 1;
 
-/// What a session has shed, as numbers: the notices announcing it are for
+/// What a session has lost, as numbers: the notices announcing it are for
 /// people, and this is what ends up in the session's loss record.
 #[derive(Default)]
 pub(crate) struct DropCounts {
@@ -29,6 +29,9 @@ pub(crate) struct DropCounts {
     pub chunks: AtomicU64,
     /// The finals among `chunks`: transcript lost, not a skipped partial.
     pub finals: AtomicU64,
+    /// Finals lost because transcribing them failed. Apart from the two above,
+    /// which the shed notices blame on load.
+    failed: AtomicU64,
 }
 
 impl DropCounts {
@@ -49,10 +52,19 @@ impl DropCounts {
         }
     }
 
+    /// Tally a chunk the provider or decoder failed on. An interim's words
+    /// come back in the next one, so only a final is a loss.
+    pub fn failed(&self, kind: ChunkKind) {
+        if kind == ChunkKind::Final {
+            self.failed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub fn totals(&self) -> SttDrops {
+        let failed = self.failed.load(Ordering::Relaxed);
         SttDrops {
-            chunks: self.chunks.load(Ordering::Relaxed),
-            finals: self.finals.load(Ordering::Relaxed),
+            chunks: self.chunks.load(Ordering::Relaxed) + failed,
+            finals: self.finals.load(Ordering::Relaxed) + failed,
         }
     }
 
@@ -112,6 +124,19 @@ impl SharedQueue {
     fn finals_ahead(&self, q: &VecDeque<AudioChunk>) -> usize {
         let queued = q.iter().filter(|c| c.kind == ChunkKind::Final).count();
         queued + self.final_in_hand.load(Ordering::Relaxed) as usize
+    }
+
+    /// What the session has lost. Once it is closed that takes in the finals
+    /// still waiting or in hand: they are gone if the worker ended early, or if
+    /// the caller has given up on it.
+    pub fn drops(&self) -> SttDrops {
+        let mut drops = self.dropped.totals();
+        if self.closed.load(Ordering::Relaxed) {
+            let left = self.finals_ahead(&self.queue.lock().unwrap()) as u64;
+            drops.chunks += left;
+            drops.finals += left;
+        }
+        drops
     }
 
     /// Chunks waiting for the worker, plus the final it is on. The worker
@@ -352,6 +377,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_failed_final_is_a_loss_but_never_blamed_on_load() {
+        let shared = SharedQueue::new();
+        shared.dropped.failed(ChunkKind::Interim);
+        assert_eq!(shared.dropped.totals(), SttDrops::default());
+
+        shared.dropped.failed(ChunkKind::Final);
+        assert_eq!(
+            shared.dropped.totals(),
+            SttDrops {
+                chunks: 1,
+                finals: 1
+            }
+        );
+        assert!(shared.shed_notice().is_none());
+        assert!(ShedReporter::new("falling behind")
+            .poll(&shared.dropped)
+            .is_none());
+    }
+
+    #[test]
     fn sustained_final_overload_evicts_oldest_final() {
         let mut q = VecDeque::new();
         for i in 0..3 {
@@ -396,6 +441,28 @@ pub(crate) mod tests {
         };
         assert!(msg.starts_with("inference queue shed 2 chunk(s)"), "{msg}");
         assert!(msg.contains("1 final(s) lost"), "{msg}");
+    }
+
+    #[test]
+    fn finals_a_closed_session_never_got_to_are_lost() {
+        let shared = SharedQueue::new();
+        for seq in 0..3 {
+            shared.push(chunk(ChunkKind::Final, seq));
+        }
+        shared.push(chunk(ChunkKind::Interim, 3));
+        shared.next_chunk().unwrap(); // seq 0 in inference
+        assert_eq!(shared.drops(), SttDrops::default(), "still coming");
+
+        shared.close();
+        let lost = |n| SttDrops {
+            chunks: n,
+            finals: n,
+        };
+        assert_eq!(shared.drops(), lost(3), "one in hand and two waiting");
+        shared.next_chunk().unwrap();
+        assert_eq!(shared.drops(), lost(2));
+        work_through_queue(&shared);
+        assert_eq!(shared.drops(), lost(0), "the worker got to them all");
     }
 
     /// Run the worker's side: take everything queued, as if each chunk came

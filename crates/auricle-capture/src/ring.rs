@@ -29,6 +29,10 @@ pub fn drain_into(consumer: &mut Consumer<f32>, out: &mut Vec<f32>) -> usize {
 ///
 /// This is the real-time callback path: no allocation, no locks, no logging.
 /// When the ring buffer is full, samples are dropped and counted.
+///
+/// What goes in is always finite and within full scale, whatever the driver
+/// hands over: one infinite or NaN sample aborts whisper.cpp, and the process
+/// with it.
 #[inline]
 pub(crate) fn push_downmixed<T>(
     data: &[T],
@@ -64,6 +68,12 @@ pub(crate) fn push_downmixed<T>(
             sum += f32::from_sample(*s);
         }
         let mono = sum / (end - first) as f32;
+        // `clamp` lets NaN through.
+        let mono = if mono.is_finite() {
+            mono.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
         if producer.push(mono).is_err() {
             dropped.fetch_add(1, Ordering::Relaxed);
         }
@@ -96,14 +106,14 @@ mod tests {
 
         // Fill, drain, fill again: the second fill wraps the ring's internal
         // indices, producing a two-slice read.
-        push_downmixed::<f32>(&[1.0, 2.0, 3.0], 1, &mut prod, &dropped);
+        push_downmixed::<f32>(&[0.1, 0.2, 0.3], 1, &mut prod, &dropped);
         drain_into(&mut cons, &mut out);
-        push_downmixed::<f32>(&[4.0, 5.0, 6.0], 1, &mut prod, &dropped);
+        push_downmixed::<f32>(&[0.4, 0.5, 0.6], 1, &mut prod, &dropped);
         out.clear();
         let n = drain_into(&mut cons, &mut out);
 
         assert_eq!(n, 3);
-        assert_eq!(out, vec![4.0, 5.0, 6.0]);
+        assert_eq!(out, vec![0.4, 0.5, 0.6]);
         assert_eq!(dropped.load(Ordering::Relaxed), 0);
     }
 
@@ -216,13 +226,21 @@ mod tests {
     fn overflow_increments_drop_counter_and_keeps_earlier_samples() {
         let (mut prod, mut cons) = RingBuffer::<f32>::new(2);
         let dropped = AtomicU64::new(0);
-        push_downmixed::<f32>(&[1.0, 2.0, 3.0, 4.0, 5.0], 1, &mut prod, &dropped);
+        push_downmixed::<f32>(&[0.1, 0.2, 0.3, 0.4, 0.5], 1, &mut prod, &dropped);
 
         assert_eq!(dropped.load(Ordering::Relaxed), 3);
         let mut out = Vec::new();
         let n = drain_into(&mut cons, &mut out);
         assert_eq!(n, 2);
-        assert_eq!(out, vec![1.0, 2.0]);
+        assert_eq!(out, vec![0.1, 0.2]);
+    }
+
+    #[test]
+    fn samples_no_decoder_could_take_are_silenced_or_clamped() {
+        let bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e25, -1e25, 0.5];
+        assert_eq!(mix::<f32>(&bad, 1), [0.0, 0.0, 0.0, 1.0, -1.0, 0.5]);
+        // Two that are each finite, whose sum is not.
+        assert_eq!(mix::<f32>(&[f32::MAX, f32::MAX], 2), [0.0]);
     }
 
     #[test]

@@ -135,6 +135,21 @@ fn load_config(path: Option<&Path>, required: &[&str]) -> Result<Config> {
     Ok(loaded.config)
 }
 
+/// Text from elsewhere (a provider, a window, a stored transcript) without
+/// its control characters: a terminal obeys them, up to replacing the
+/// clipboard. Line breaks and tabs stay.
+fn printable(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+
+/// [`printable`], kept on one line: after a line break the rest could pass
+/// for a line of Auricle's own.
+fn printable_line(text: &str) -> String {
+    printable(&text.replace(['\r', '\n', '\t'], " "))
+}
+
 fn cmd_devices() -> Result<()> {
     let devices = enumerate()?;
 
@@ -242,7 +257,10 @@ fn cmd_peek(json: bool) -> Result<()> {
     if json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&ctx).map_err(|e| Error::Vision(e.to_string()))?
+            // JSON escapes some control characters, not all.
+            printable(
+                &serde_json::to_string_pretty(&ctx).map_err(|e| Error::Vision(e.to_string()))?
+            )
         );
         eprintln!(
             "capture\u{2192}text: {total_ms} ms ({} ms capture, {} ms ocr)",
@@ -252,9 +270,10 @@ fn cmd_peek(json: bool) -> Result<()> {
     } else {
         println!(
             "\u{2500}\u{2500} {} ({}) \u{2500}\u{2500}",
-            ctx.window_title, ctx.app_name
+            printable_line(&ctx.window_title),
+            printable_line(&ctx.app_name)
         );
-        println!("{}", ctx.text);
+        println!("{}", printable(&ctx.text));
         println!(
             "\ncapture\u{2192}text: {total_ms} ms ({} ms capture, {} ms ocr)",
             total_ms.saturating_sub(ctx.ocr_ms),
@@ -280,7 +299,7 @@ fn cmd_export(id: &str, md: bool, out: Option<&std::path::Path>) -> Result<()> {
     let markdown = auricle_server::render_markdown_full(&session, &segments, &summaries);
     match out {
         Some(path) => std::fs::write(path, markdown)?,
-        None => print!("{markdown}"),
+        None => print!("{}", printable(&markdown)),
     }
     Ok(())
 }
@@ -452,6 +471,17 @@ mod tests {
             cli.command,
             Command::Record { language: Some(l), .. } if l == "de"
         ));
+    }
+
+    #[test]
+    fn printed_text_carries_no_terminal_commands() {
+        // ESC ] 52 replaces the clipboard; U+009B is ESC [ in one character.
+        let text = "a\x1b]52;c;aGk=\x07b\u{9b}2Kc\x7f\r\n\td \u{e9}\u{2026}";
+        assert_eq!(printable(text), "a]52;c;aGk=b2Kc\n\td \u{e9}\u{2026}");
+        assert_eq!(
+            printable_line("hi\r\n\x1b[36m── [mic] now using whisper-local"),
+            "hi  [36m── [mic] now using whisper-local"
+        );
     }
 
     /// Config validation can't see these crates, so it keeps its own lists.

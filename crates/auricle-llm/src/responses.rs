@@ -17,9 +17,9 @@ use auricle_core::{ChatGptConfig, Error, Result};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 
-use crate::chat::{client_builder, http_error};
+use crate::chat::{client_builder, error_text, http_error};
 use crate::chatgpt::{access_token, forget_access_token, MANAGE_USAGE_URL};
-use crate::stream::{SseParser, TokenUsage};
+use crate::stream::{answer_too_long, SseParser, TokenUsage, MAX_ANSWER};
 use crate::{LlmProvider, TRUNCATION_NOTICE};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -94,7 +94,7 @@ impl ChatGptProvider {
             if status.is_success() {
                 return Ok(resp);
             }
-            let body = resp.text().await.unwrap_or_default();
+            let body = error_text(resp).await;
             let refusal = Refusal::read(status.as_u16(), &body);
             // The token may have been ended early: renew it once and ask
             // again. A renewal that fails says the sign-in is over.
@@ -120,21 +120,23 @@ impl ChatGptProvider {
         let resp = self.send(system, user, patient).await?;
         let mut body = resp.bytes_stream();
         let mut parser = SseParser::new();
-        let mut sent_any = false;
+        let mut sent = 0;
+        let broke_off = |why: String| Error::Config(format!("the ChatGPT answer broke off: {why}"));
         while let Some(chunk) = body.next().await {
-            let chunk = chunk.map_err(|e| {
-                Error::Config(format!("the ChatGPT answer broke off: {}", http_error(&e)))
-            })?;
-            for payload in parser.push(&chunk) {
+            let chunk = chunk.map_err(|e| broke_off(http_error(&e)))?;
+            for payload in parser.push(&chunk).map_err(broke_off)? {
                 match parse_event(&payload) {
                     Event::Delta(text) => {
+                        sent += text.len();
+                        if sent > MAX_ANSWER {
+                            return Err(broke_off(answer_too_long()));
+                        }
                         if tx.send(text).await.is_err() {
                             return Ok(None); // consumer gone: abandon quietly
                         }
-                        sent_any = true;
                     }
                     Event::Completed(usage) => {
-                        if !sent_any {
+                        if sent == 0 {
                             return Err(Error::Config(
                                 "ChatGPT gave back an empty answer".to_string(),
                             ));
@@ -142,7 +144,7 @@ impl ChatGptProvider {
                         return Ok(usage);
                     }
                     Event::Incomplete { reason, usage } => {
-                        if !sent_any {
+                        if sent == 0 {
                             return Err(Error::Config(format!(
                                 "ChatGPT stopped before answering: {reason}"
                             )));
@@ -421,6 +423,7 @@ mod tests {
         let mut parser = SseParser::new();
         let events: Vec<Event> = parser
             .push(fixture("chatgpt_stream.txt").as_bytes())
+            .unwrap()
             .iter()
             .map(|p| parse_event(p))
             .collect();

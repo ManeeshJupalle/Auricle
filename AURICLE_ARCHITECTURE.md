@@ -258,7 +258,7 @@ api_key_env = "DEEPGRAM_API_KEY"   # keys via env only; never stored in SQLite o
 
 [llm]
 provider = "ollama"
-base_url = "http://localhost:11434/v1"
+base_url = "http://127.0.0.1:11434/v1"
 model = "llama3.1"
 
 [server]
@@ -303,4 +303,4 @@ Meeting-bot joining (that's Attendee's lane) • ML diarization • macOS/Linux 
 
 ## 11. Ship Definition
 
-GitHub repo with README (hero demo GIF, benchmark table, architecture diagram, honest limitations section) • `cargo install auricle` from crates.io • prebuilt Windows release binary in GitHub Releases • BUILDING.md • LinkedIn post • repo topics: `rust`, `speech-to-text`, `whisper`, `local-first`, `meeting-notes`, `privacy`, `real-time`.
+GitHub repo with README (hero demo GIF, benchmark table, architecture diagram, honest limitations section) • `cargo install auricle-cli` from crates.io • prebuilt Windows release binary in GitHub Releases • BUILDING.md • LinkedIn post • repo topics: `rust`, `speech-to-text`, `whisper`, `local-first`, `meeting-notes`, `privacy`, `real-time`.

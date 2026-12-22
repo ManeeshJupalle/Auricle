@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use auricle_core::{ChannelId, ChatGptConfig, Config};
 use auricle_server::{build_router, Engine, EngineOptions};
@@ -25,12 +26,20 @@ fn fixture(name: &str) -> Vec<u8> {
     .expect("fixture present")
 }
 
+/// One test at a time: Windows can lose an entry that is written while another
+/// thread writes or deletes one of its own.
+static STORE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The credential entry a test keeps its sign-in in, removed when dropped.
 /// `None` when this machine has no credential store.
-struct Credential(String);
+struct Credential(
+    String,
+    #[allow(dead_code)] std::sync::MutexGuard<'static, ()>,
+);
 
 impl Credential {
     fn new(test: &str) -> Option<Credential> {
+        let turn = STORE.lock().unwrap_or_else(|e| e.into_inner());
         let name = format!("AURICLE_TEST_CHATGPT_{test}_{}", std::process::id());
         let usable = auricle_core::secret_set(&name, "{}").is_ok()
             && auricle_core::secret_delete(&name).is_ok();
@@ -38,7 +47,7 @@ impl Credential {
             eprintln!("no credential store here: skipping the ChatGPT {test} test");
             return None;
         }
-        Some(Credential(name))
+        Some(Credential(name, turn))
     }
 
     fn stored(&self) -> serde_json::Value {
@@ -121,9 +130,9 @@ fn chatgpt_config(auth: &str, api: &str, credential: &Credential) -> Config {
     cfg
 }
 
-/// Sign in through the engine's routes, as the browser would come back.
-/// Returns the issued client ID, and whether the sign-in registered.
-async fn sign_in(base: &str, auth: &MockServer, expires_in: u64) -> (String, bool) {
+/// Start a sign-in through the engine's routes. Returns the query of the page
+/// the browser would open.
+async fn start_sign_in(base: &str) -> HashMap<String, String> {
     let client = reqwest::Client::new();
     let started = client
         .post(format!("{base}/api/v1/llm/chatgpt/sign-in"))
@@ -135,7 +144,13 @@ async fn sign_in(base: &str, auth: &MockServer, expires_in: u64) -> (String, boo
     let url: serde_json::Value = started.json().await.unwrap();
     let url = reqwest::Url::parse(url["url"].as_str().unwrap()).unwrap();
     assert_eq!(url.path(), "/api/accounts/authorize");
-    let q: HashMap<String, String> = url.query_pairs().into_owned().collect();
+    url.query_pairs().into_owned().collect()
+}
+
+/// Sign in through the engine's routes, as the browser would come back.
+/// Returns the issued client ID, and whether the sign-in registered.
+async fn sign_in(base: &str, auth: &MockServer, expires_in: u64) -> (String, bool) {
+    let q = start_sign_in(base).await;
     assert_eq!(q["response_type"], "code");
     assert_eq!(q["code_challenge_method"], "S256");
     assert_eq!(q["resource"], "https://api.openai.com/v1");
@@ -351,7 +366,7 @@ async fn sign_in_summarize_and_sign_out() {
         .unwrap();
     assert!(egress.to_string().contains("chatgpt"), "{egress}");
 
-    // Sign out: OpenAI is asked to revoke, and the registration stays.
+    // Sign out: OpenAI is asked to revoke, and only the host ID stays.
     Mock::given(method("POST"))
         .and(path("/api/accounts/oauth/revoke"))
         .and(body_string_contains("token=refresh-1"))
@@ -400,6 +415,191 @@ async fn sign_in_summarize_and_sign_out() {
     let (_, registered) = sign_in(&base, &auth, 3600).await;
     assert!(registered);
     assert_eq!(credential.stored()["host_id"], host_id.as_str());
+}
+
+/// Answer renewals with `response`, after long enough for a test to do
+/// something while one is under way.
+async fn answer_renewals_slowly(auth: &MockServer, response: ResponseTemplate) {
+    Mock::given(method("POST"))
+        .and(path("/api/accounts/oauth/token"))
+        .and(body_string_contains("grant_type=refresh_token"))
+        .respond_with(response.set_delay(Duration::from_secs(1)))
+        .mount(auth)
+        .await;
+}
+
+/// Wait for OpenAI to be asked for a token by `grant`.
+async fn token_asked_for(auth: &MockServer, grant: &str) {
+    let grant = format!("grant_type={grant}");
+    for _ in 0..200 {
+        let asked = auth.received_requests().await.unwrap();
+        if asked
+            .iter()
+            .any(|r| String::from_utf8_lossy(&r.body).contains(&grant))
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("no {grant} request came");
+}
+
+#[tokio::test]
+async fn a_client_that_goes_away_does_not_end_a_renewal() {
+    let Some(credential) = Credential::new("gone") else {
+        return;
+    };
+    let auth = MockServer::start().await;
+    let cfg = chatgpt_config(&auth.uri(), &auth.uri(), &credential);
+    let (base, _engine) = spawn_server(cfg, "gone").await;
+    sign_in(&base, &auth, 60).await;
+    let renewed = ResponseTemplate::new(200).set_body_json(token_body(None, "refresh-2", 3600));
+    answer_renewals_slowly(&auth, renewed).await;
+
+    let request = tokio::spawn(reqwest::get(format!("{base}/api/v1/llm/chatgpt/models")));
+    token_asked_for(&auth, "refresh_token").await;
+    request.abort();
+
+    // refresh-1 is spent by now, so losing refresh-2 would end the sign-in.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(credential.stored()["refresh_token"], "refresh-2");
+}
+
+#[tokio::test]
+async fn a_sign_in_that_finishes_during_a_renewal_is_the_one_kept() {
+    let Some(credential) = Credential::new("overlap") else {
+        return;
+    };
+    let auth = MockServer::start().await;
+    let cfg = chatgpt_config(&auth.uri(), &auth.uri(), &credential);
+    let (base, _engine) = spawn_server(cfg, "overlap").await;
+    sign_in(&base, &auth, 60).await;
+    let renewed = ResponseTemplate::new(200).set_body_json(token_body(None, "refresh-2", 3600));
+    answer_renewals_slowly(&auth, renewed).await;
+
+    let request = tokio::spawn(reqwest::get(format!("{base}/api/v1/llm/chatgpt/models")));
+    token_asked_for(&auth, "refresh_token").await;
+    sign_in(&base, &auth, 3600).await;
+    request.await.unwrap().unwrap();
+
+    // What the new sign-in brought, not what the old one's renewal did.
+    assert_eq!(credential.stored()["refresh_token"], "refresh-1");
+}
+
+#[tokio::test]
+async fn a_refusal_of_a_token_another_auricle_replaced_keeps_the_sign_in() {
+    let Some(credential) = Credential::new("shared") else {
+        return;
+    };
+    let auth = MockServer::start().await;
+    let cfg = chatgpt_config(&auth.uri(), &auth.uri(), &credential);
+    let (base, _engine) = spawn_server(cfg, "shared").await;
+    sign_in(&base, &auth, 60).await;
+    let refused = ResponseTemplate::new(400)
+        .set_body_raw(fixture("chatgpt_refresh_invalid.json"), "application/json");
+    answer_renewals_slowly(&auth, refused).await;
+
+    let request = tokio::spawn(reqwest::get(format!("{base}/api/v1/llm/chatgpt/models")));
+    token_asked_for(&auth, "refresh_token").await;
+    let mut stored = credential.stored();
+    stored["refresh_token"] = serde_json::json!("refresh-from-the-other");
+    auricle_core::secret_set(&credential.0, &stored.to_string()).unwrap();
+    assert_eq!(request.await.unwrap().unwrap().status(), 502);
+
+    assert_eq!(credential.stored(), stored);
+    assert_eq!(status(&base).await["signed_in"], true);
+}
+
+#[tokio::test]
+async fn a_callback_from_anywhere_else_changes_nothing() {
+    let Some(credential) = Credential::new("stray") else {
+        return;
+    };
+    let auth = MockServer::start().await;
+    let cfg = chatgpt_config(&auth.uri(), &auth.uri(), &credential);
+    let (base, _engine) = spawn_server(cfg, "stray").await;
+    let q = start_sign_in(&base).await;
+    let client = reqwest::Client::new();
+    let callback = |query: Vec<(&'static str, String)>| {
+        let request = client.get(&q["redirect_uri"]).query(&query);
+        async move { request.send().await.unwrap().text().await.unwrap() }
+    };
+
+    let error = ("error", "x".to_string());
+    let text = ("error_description", "Call 555-0100".to_string());
+    let wrong = ("state", "not-the-state".to_string());
+    for query in [
+        vec![],
+        vec![error.clone(), text.clone()],
+        vec![error, text, wrong.clone()],
+        vec![("code", "the-code".to_string()), wrong],
+    ] {
+        let page = callback(query).await;
+        assert!(page.contains("isn't the sign-in"), "{page}");
+        assert!(!page.contains("555"), "{page}");
+        let now = status(&base).await;
+        assert_eq!(now["signing_in"], true, "{now}");
+        assert_eq!(now["error"], serde_json::Value::Null, "{now}");
+    }
+
+    // The browser's own answer still counts, a refusal here.
+    let page = callback(vec![
+        ("error", "access_denied".to_string()),
+        ("state", q["state"].clone()),
+    ])
+    .await;
+    assert!(page.contains("wasn't approved"), "{page}");
+}
+
+#[tokio::test]
+async fn a_reloaded_callback_does_not_hold_up_the_sign_in() {
+    let Some(credential) = Credential::new("reload") else {
+        return;
+    };
+    let auth = MockServer::start().await;
+    let cfg = chatgpt_config(&auth.uri(), &auth.uri(), &credential);
+    let (base, _engine) = spawn_server(cfg, "reload").await;
+    let q = start_sign_in(&base).await;
+    let id_token = id_token(&auth.uri(), "app_issued", &q["nonce"]);
+    let tokens = token_body(Some(id_token), "refresh-1", 3600);
+    Mock::given(method("POST"))
+        .and(path("/api/accounts/oauth/token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(tokens)
+                .set_delay(Duration::from_secs(1)),
+        )
+        .mount(&auth)
+        .await;
+    let callback = || {
+        reqwest::Client::new()
+            .get(&q["redirect_uri"])
+            .query(&[
+                ("code", "the-code"),
+                ("state", q["state"].as_str()),
+                ("client_id", "app_issued"),
+            ])
+            .timeout(Duration::from_secs(10))
+            .send()
+    };
+
+    let first = tokio::spawn(callback());
+    token_asked_for(&auth, "authorization_code").await;
+    let again = callback().await.unwrap().text().await.unwrap();
+    assert!(again.contains("already finished"), "{again}");
+    let page = first.await.unwrap().unwrap().text().await.unwrap();
+    assert!(page.contains("signed in to ChatGPT as"), "{page}");
+
+    let mut now = status(&base).await;
+    for _ in 0..80 {
+        if now["signing_in"] == false {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        now = status(&base).await;
+    }
+    assert_eq!(now["signing_in"], false, "{now}");
+    assert_eq!(now["signed_in"], true, "{now}");
 }
 
 #[tokio::test]

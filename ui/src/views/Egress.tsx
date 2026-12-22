@@ -129,8 +129,7 @@ export function Egress() {
             )}
             {agent.count > 0 && (
               <p className="egress-headline">
-                {cloud.count === 0 && <>Auricle sent nothing off this machine. </>}
-                Local agents read your transcript {agent.count}{' '}
+                Agents read your transcript {agent.count}{' '}
                 {agent.count === 1 ? 'time' : 'times'} ({agent.who.join(', ')}). Where they sent it
                 next is out of Auricle&rsquo;s sight.
               </p>
@@ -139,9 +138,13 @@ export function Egress() {
         )}
         <p className="note">
           Every audio stream, prompt, summary, and auto-title is listed here with where it went and
-          roughly how big it was, never what it said. Work done on this machine is listed too, so a
-          quiet ledger is never a gap. Auricle can vouch for what it sent, not for what a program
-          that read from it did afterwards.
+          roughly how big it was, never what it said. Work done on this machine is listed too,
+          except dictation, which is listed only when it goes to a cloud provider. Auricle can
+          vouch for what it sent, not for what a program that read from it did afterwards.
+        </p>
+        <p className="note">
+          If you let other computers connect to Auricle, what they read is listed only when an agent
+          reads it over MCP, and nothing here says it went to another computer.
         </p>
       </section>
 
@@ -177,7 +180,7 @@ export function Egress() {
                 <span className="egress-lane agent" aria-hidden="true">
                   <i />
                 </span>
-                Read by an agent on this machine
+                Read by an agent
               </li>
               <li>
                 <span className="egress-lane cloud" aria-hidden="true">

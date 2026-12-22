@@ -233,8 +233,14 @@ fn seed(engine: &Engine, id: &str, tracks: &[&str], repeats: usize) {
     store
         .create_session(id, "saved", 1_700_000_000, "old", &meta)
         .unwrap();
+    // On the far side when only that was recorded: a line whose side has no
+    // audio is one that no run may take away.
+    let first = match tracks {
+        ["loopback"] => ChannelId::Loopback,
+        _ => ChannelId::Mic,
+    };
     store
-        .insert_segment(id, ChannelId::Mic, "You", 0, 900, "old line one", "old")
+        .insert_segment(id, first, "You", 0, 900, "old line one", "old")
         .unwrap();
     store
         .insert_segment(
@@ -437,6 +443,134 @@ async fn silence_does_not_replace_lines() {
     assert_eq!(outcome, "failed");
     assert!(message.unwrap().contains("no speech was heard"));
     assert_eq!(lines(&engine, "s1"), old_lines());
+}
+
+/// Check that `s1` is turned away because of its audio, with nothing sent to
+/// anyone or put on the ledger as sent, and keeps its transcript.
+async fn turned_away_as_incomplete(engine: &Arc<Engine>, before: &[(String, String)]) {
+    let ledger = || engine.store().list_egress(Some("s1"), 10, 0).unwrap().len();
+    let recorded = ledger();
+    match start(engine, "s1").await {
+        Err(e @ RetranscribeError::AudioIncomplete) => {
+            let why = e.to_string();
+            assert!(why.contains("ends before this transcript does"), "{why}");
+        }
+        other => panic!("expected AudioIncomplete, got {other:?}"),
+    }
+    assert_eq!(engine.retranscription(), None);
+    assert_eq!(ledger(), recorded, "the ledger says audio was read");
+    assert_eq!(lines(engine, "s1"), before);
+}
+
+#[tokio::test]
+async fn a_side_whose_track_is_gone_keeps_the_old_transcript() {
+    let (engine, script) = engine("track-gone", script());
+    seed(&engine, "s1", &["mic", "loopback"], 1);
+    let mic = engine.data_root().join("sessions/s1/mic_16k.wav");
+    // First unreadable, then not there at all.
+    std::fs::write(&mic, b"not a recording").unwrap();
+    turned_away_as_incomplete(&engine, &old_lines()).await;
+    std::fs::remove_file(&mic).unwrap();
+    turned_away_as_incomplete(&engine, &old_lines()).await;
+    // Known before the start, so the other side went nowhere either.
+    assert_eq!(script.fed.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_track_that_ends_early_keeps_the_old_transcript() {
+    let (engine, script) = engine("track-short", script());
+    seed(&engine, "s1", &["mic", "loopback"], 4);
+    engine
+        .store()
+        .insert_segment(
+            "s1",
+            ChannelId::Mic,
+            "You",
+            50_000,
+            52_000,
+            "old line three",
+            "old",
+        )
+        .unwrap();
+    let mut before = old_lines();
+    before.push(("old".to_string(), "old line three".to_string()));
+
+    // The header still promises a minute, and 15 s of it are there.
+    let mic = engine.data_root().join("sessions/s1/mic_16k.wav");
+    let file = std::fs::OpenOptions::new().write(true).open(&mic).unwrap();
+    file.set_len(44 + 15 * 32_000).unwrap();
+    drop(file);
+    let mut events = engine.subscribe_important();
+    start(&engine, "s1").await.unwrap();
+    let (outcome, message, count) = finished(&mut events).await;
+    assert_eq!((outcome, count), ("failed", 0));
+    let message = message.unwrap();
+    assert!(
+        message.contains("ends before this transcript does"),
+        "{message}"
+    );
+    assert_eq!(lines(&engine, "s1"), before);
+    let fed = script.fed.load(Ordering::SeqCst);
+    assert!(fed > 0, "only reading the track could show that");
+
+    // A header that says so itself: refused before anything is read.
+    let short = hound::WavReader::open(engine.data_root().join("sessions/s1/loopback_16k.wav"));
+    let mut short = short.unwrap();
+    let mut wav = hound::WavWriter::create(&mic, short.spec()).unwrap();
+    for sample in short.samples::<i16>().take(15 * 16_000) {
+        wav.write_sample(sample.unwrap()).unwrap();
+    }
+    wav.finalize().unwrap();
+    turned_away_as_incomplete(&engine, &before).await;
+    assert_eq!(script.fed.load(Ordering::SeqCst), fed);
+}
+
+#[tokio::test]
+async fn a_line_begun_just_past_the_end_of_its_track_is_no_obstacle() {
+    // A crash takes the last seconds of a track with it.
+    let (engine, _script) = engine("track-torn", script());
+    seed(&engine, "s1", &["loopback"], 1);
+    engine
+        .store()
+        .insert_segment(
+            "s1",
+            ChannelId::Loopback,
+            "Them",
+            20_000,
+            21_000,
+            "old line three",
+            "old",
+        )
+        .unwrap();
+    let mut events = engine.subscribe_important();
+
+    start(&engine, "s1").await.unwrap();
+    assert_eq!(finished(&mut events).await.0, "replaced");
+}
+
+#[tokio::test]
+async fn retention_leaves_a_meeting_alone_while_it_is_transcribed_again() {
+    let (engine, script) = engine("retention", script());
+    script.hold.store(true, Ordering::SeqCst);
+    seed(&engine, "s1", &["loopback"], 1);
+    let store = engine.store();
+    store
+        .set_setting("retention_days", &serde_json::json!(1))
+        .unwrap();
+    let two_days_on = 1_700_000_060 + 2 * 86_400;
+    start(&engine, "s1").await.unwrap();
+
+    let sweep = engine.sweep_retention_at(two_days_on).unwrap();
+    assert_eq!((sweep.deleted, sweep.notice), (0, None));
+    assert_eq!(lines(&engine, "s1"), old_lines());
+    assert!(engine.data_root().join("sessions/s1").exists());
+
+    // Only for as long as it runs.
+    assert!(engine.stop_retranscription("s1"));
+    until("the run to end", || engine.retranscription().is_none()).await;
+    let sweep = engine.sweep_retention_at(two_days_on + 60).unwrap();
+    assert_eq!(sweep.deleted, 1);
+    assert!(store.get_session("s1").unwrap().is_none());
 }
 
 #[tokio::test]

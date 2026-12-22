@@ -1,17 +1,20 @@
 ﻿// Phase 6A self-verification: summarize a real stored session from the
 // browser (template + provider pickers) and screenshot the rendered result.
-// Usage: node scripts/summary_shot.mjs <shots dir>   (daemon must be running)
+// Usage: node scripts/summary_shot.mjs <shots dir>
+// Assumes: a test daemon at AURICLE_URL (see daemon.mjs) with a stored session.
 
 import { chromium } from 'playwright';
 import { mkdirSync } from 'node:fs';
+import { daemonUrl } from './daemon.mjs';
 
 const SHOTS = process.argv[2];
+const BASE = await daemonUrl();
 mkdirSync(SHOTS, { recursive: true });
 
 const browser = await chromium.launch();
 const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
 page.on('pageerror', (e) => console.log(`[pageerror] ${e.message}`));
-await page.goto('http://127.0.0.1:4820');
+await page.goto(BASE);
 await page.waitForSelector('.conn.open', { timeout: 10_000 });
 
 const VIEW_ONLY = process.argv.includes('--view-only');

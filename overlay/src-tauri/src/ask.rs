@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use futures_util::future::{AbortHandle, AbortRegistration, Abortable};
 use futures_util::StreamExt;
 
-use crate::sse;
+use crate::{listener, sse};
 
 #[derive(Default)]
 pub struct AskSlot {
@@ -51,6 +51,7 @@ async fn forward(
     body: &serde_json::Value,
     mut on_event: impl FnMut(serde_json::Value),
 ) -> Result<(), String> {
+    listener::check(base_url)?;
     let resp = http
         .post(format!("{base_url}/api/v1/ask"))
         .json(body)
@@ -213,6 +214,15 @@ mod tests {
     async fn an_ask_error_event_needs_no_second_error() {
         let base = finite_stream("data: {\"type\":\"ask_error\",\"message\":\"no key\"}\n\n");
         assert_eq!(run_to_the_end(&base).await, (Ok(()), 1));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_ask_is_never_sent_to_another_accounts_program() {
+        let (result, seen) = run_to_the_end(listener::tests::NOT_OURS).await;
+        assert_eq!(seen, 0);
+        let err = result.unwrap_err();
+        assert!(err.contains("Another account's program"), "{err}");
     }
 
     #[tokio::test]

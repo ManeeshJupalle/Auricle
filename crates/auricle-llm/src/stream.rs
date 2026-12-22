@@ -34,14 +34,26 @@ pub struct TokenUsage {
 /// The `data: [DONE]` sentinel payload.
 pub const DONE_SENTINEL: &str = "[DONE]";
 
+/// The most a streamed answer, or one event of it, may hold. A model's longest
+/// answer is under 1 MB, and the Responses API repeats it whole in its last
+/// event; past this the server isn't going to stop.
+pub(crate) const MAX_ANSWER: usize = 4 * 1024 * 1024;
+
+pub(crate) fn answer_too_long() -> String {
+    format!("the answer ran past {} MB", MAX_ANSWER >> 20)
+}
+
 /// Incremental SSE event splitter: feed raw response bytes in any
 /// chunking, get back complete `data:` payloads in order. Handles events
 /// split across network chunks (byte-at-a-time verified in tests).
 #[derive(Default)]
 pub struct SseParser {
+    /// The line still coming in: no newline in it yet.
     buf: Vec<u8>,
     /// data lines of the event currently being accumulated.
     data: Vec<String>,
+    /// What `data` came to on the wire.
+    data_bytes: usize,
 }
 
 impl SseParser {
@@ -50,33 +62,42 @@ impl SseParser {
     }
 
     /// Feed bytes; returns each completed event's `data` payload
-    /// (multi-line data joined with `\n` per the SSE spec).
-    pub fn push(&mut self, bytes: &[u8]) -> Vec<String> {
+    /// (multi-line data joined with `\n` per the SSE spec). An error once an
+    /// unfinished event is over [`MAX_ANSWER`].
+    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<String>, String> {
+        // Only the new bytes are searched: a long line comes in thousands of
+        // pushes, and reading it from its start each time adds up to minutes.
+        let mut searched = self.buf.len();
         self.buf.extend_from_slice(bytes);
         let mut out = Vec::new();
         // Consume complete lines; the remainder stays buffered until the
         // next push.
-        while let Some(nl) = self.buf.iter().position(|&b| b == b'\n') {
-            let mut line: Vec<u8> = self.buf.drain(..=nl).collect();
-            line.pop(); // the \n
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            let line = String::from_utf8_lossy(&line).into_owned();
+        let mut start = 0;
+        while let Some(nl) = self.buf[searched..].iter().position(|&b| b == b'\n') {
+            let end = searched + nl;
+            let line = &self.buf[start..end];
+            (start, searched) = (end + 1, end + 1);
+            let line = String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(line));
             if line.is_empty() {
                 // Blank line: event boundary.
                 if !self.data.is_empty() {
                     out.push(self.data.join("\n"));
                     self.data.clear();
+                    self.data_bytes = 0;
                 }
             } else if let Some(payload) = line.strip_prefix("data:") {
                 self.data
                     .push(payload.strip_prefix(' ').unwrap_or(payload).to_string());
+                self.data_bytes += line.len();
             }
             // Other field lines (`event:`, `id:`, comments) are ignored —
             // none were observed in the captures.
         }
-        out
+        self.buf.drain(..start);
+        if self.buf.len() + self.data_bytes > MAX_ANSWER {
+            return Err(answer_too_long());
+        }
+        Ok(out)
     }
 }
 
@@ -204,7 +225,7 @@ mod tests {
         let mut finish = None;
         let mut done = false;
         for chunk in bytes.chunks(chunk_size) {
-            for payload in parser.push(chunk) {
+            for payload in parser.push(chunk).unwrap() {
                 assert!(!done, "no payloads may follow [DONE]");
                 if payload == DONE_SENTINEL {
                     done = true;
@@ -305,11 +326,49 @@ mod tests {
     fn crlf_and_multiline_data_are_tolerated() {
         // Not observed in captures, but legal SSE — must not corrupt.
         let mut parser = SseParser::new();
-        let events = parser.push(b"data: {\"a\":1}\r\n\r\ndata: line1\ndata: line2\n\n");
+        let events = parser
+            .push(b"data: {\"a\":1}\r\n\r\ndata: line1\ndata: line2\n\n")
+            .unwrap();
         assert_eq!(
             events,
             vec!["{\"a\":1}".to_string(), "line1\nline2".to_string()]
         );
+    }
+
+    #[test]
+    fn an_event_that_never_ends_is_an_error() {
+        let filler = vec![b'x'; 64 * 1024];
+        let lines = b"data: x\n".repeat(8 * 1024);
+        // One line without an end, and an event of many short ones.
+        for (start, more) in [(&b"data: "[..], &filler), (b"", &lines)] {
+            let mut parser = SseParser::new();
+            parser.push(start).unwrap();
+            let pushes = 2 * MAX_ANSWER / more.len();
+            let refused = (0..pushes).position(|_| parser.push(more).is_err());
+            assert!(refused.is_some(), "kept over {MAX_ANSWER} bytes");
+        }
+        // Events that do end may add up to any length.
+        let mut parser = SseParser::new();
+        let event = [b"data: ", &filler[..], b"\n\n"].concat();
+        for _ in 0..2 * MAX_ANSWER / event.len() {
+            assert_eq!(parser.push(&event).unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_long_line_is_read_once() {
+        // Searched from its start at every push, this line takes minutes;
+        // so do the short ones, each moved to the front of the rest.
+        let started = std::time::Instant::now();
+        let mut parser = SseParser::new();
+        for _ in 0..400_000 {
+            assert!(parser.push(b"x").unwrap().is_empty());
+        }
+        parser.push(b"\n").unwrap();
+        assert!(parser.push(&b":\n".repeat(1_000_000)).unwrap().is_empty());
+        assert_eq!(parser.push(b"data: ok\n\n").unwrap(), ["ok"]);
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
     }
 
     #[test]
@@ -327,7 +386,7 @@ mod tests {
                 .contains("model"));
             // No `data:` framing → the SSE splitter yields nothing.
             let mut parser = SseParser::new();
-            assert!(parser.push(body.as_bytes()).is_empty());
+            assert!(parser.push(body.as_bytes()).unwrap().is_empty());
         }
     }
 }

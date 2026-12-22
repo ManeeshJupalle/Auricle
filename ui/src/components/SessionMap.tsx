@@ -205,12 +205,12 @@ export const SessionMap = forwardRef<
     hits?: MapHit[];
     /** Where the recording was cut off, when it didn't stop cleanly. */
     cutMs?: number;
-    /** Where one side's device went away. That lane is dead from there on. */
-    lost?: MapHit;
+    /** Where a side's device went away. That lane is dead from there on. */
+    lost?: MapHit[];
     /** Pick a moment anywhere on the line, not just on a block. */
     onSeek?: (ms: number) => void;
   }
->(function SessionMap({ turns, durationMs, onPick, hits = [], cutMs, lost, onSeek }, ref) {
+>(function SessionMap({ turns, durationMs, onPick, hits = [], cutMs, lost = [], onSeek }, ref) {
   const blocks = useMemo(() => layoutMap(turns, durationMs), [turns, durationMs]);
   const shares = useMemo(
     () => talkShares(blocks, turns, durationMs),
@@ -246,7 +246,9 @@ export const SessionMap = forwardRef<
   if (turns.length === 0 || durationMs <= 0) return null;
 
   // A loss near the end would land on the end's own label, and matters more.
-  const lostNearEnd = lost !== undefined && durationMs - lost.ms < durationMs * 0.06;
+  const lostNearEnd = lost.some((l) => durationMs - l.ms < durationMs * 0.06);
+  // One headset is often both sides, and two labels at one moment would overlap.
+  const lostTogether = lost.length > 1 && Math.abs(lost[0].ms - lost[1].ms) < durationMs * 0.06;
 
   // The transcript can reload with fewer blocks than the one last focused.
   const current = Math.min(active, blocks.length - 1);
@@ -305,13 +307,14 @@ export const SessionMap = forwardRef<
             aria-hidden="true"
           />
         )}
-        {lost && (
+        {lost.map((l) => (
           <div
-            className={`map-lost ${lost.channel}`}
-            style={along((lost.ms / durationMs) * 100)}
+            key={l.channel}
+            className={`map-lost ${l.channel}`}
+            style={along((l.ms / durationMs) * 100)}
             aria-hidden="true"
           />
-        )}
+        ))}
         {hits.map((h) => (
           <span
             key={`${h.channel}-${h.ms}`}
@@ -338,11 +341,11 @@ export const SessionMap = forwardRef<
             Cut off
           </span>
         )}
-        {lost && (
-          <span className="cut" style={along((lost.ms / durationMs) * 100)}>
-            {lost.channel === 'mic' ? 'Mic lost' : 'Audio lost'}
+        {(lostTogether ? lost.slice(0, 1) : lost).map((l) => (
+          <span key={l.channel} className="cut" style={along((l.ms / durationMs) * 100)}>
+            {lostTogether ? 'Both lost' : l.channel === 'mic' ? 'Mic lost' : 'Audio lost'}
           </span>
-        )}
+        ))}
       </div>
     </div>
   );

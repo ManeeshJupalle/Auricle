@@ -66,5 +66,5 @@ body:
     attributes:
       label: Diagnostics
       description: |
-        Optional. The About tab's **Copy diagnostics** button copies the version and recent crash traces, with no meeting content. Lines from `%LOCALAPPDATA%\auricle\engine.log` help too; please check them for anything private first.
+        Optional. The About tab's **Copy diagnostics** button copies the version and recent crash traces. Auricle puts no meeting content in them, but a crash message can quote a short piece of the text it failed on. Lines from `%LOCALAPPDATA%\auricle\engine.log` help too. Please check both for anything private first.
       render: text

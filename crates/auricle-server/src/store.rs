@@ -306,8 +306,13 @@ fn enable_wal(conn: &Connection) -> Result<()> {
 /// and waiting out a long reader such as a backup would stall capture for the
 /// whole busy timeout. Ordinary reads finish well inside the short wait; after
 /// a long one the text leaves at a later checkpoint, at the latest on close.
+///
+/// Neither step reaches the copies of moved rows SQLite can leave in the gaps
+/// of a page still in use, so the next start rewrites the file as well: see
+/// [`Store::scrub_once`].
 fn flush_wal(conn: &Connection) {
     let _ = conn.busy_timeout(Duration::from_millis(100));
+    let _ = conn.execute("DELETE FROM settings WHERE key = ?1", [SCRUBBED_SETTING]);
     let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
     // rusqlite's default, which every other write relies on.
     let _ = conn.busy_timeout(Duration::from_secs(5));
@@ -329,11 +334,55 @@ fn schema_version(conn: &Connection, latest: usize) -> Result<usize> {
     Ok(version as usize)
 }
 
-/// The setting that records [`Store::scrub_once`] having run. In the
-/// database, because nothing else outlasts the open that did the migrating:
-/// `auricle export` or an earlier build may bring the schema up to date and
-/// leave the file as it was.
+/// The setting that records [`Store::scrub_once`] having run since the last
+/// delete. In the database, because nothing else outlasts the open that did the
+/// migrating: `auricle export` or an earlier build may bring the schema up to
+/// date and leave the file as it was.
 const SCRUBBED_SETTING: &str = "db_scrubbed";
+/// Its value. 0.5.2 to 0.5.9 wrote `true` once and kept it through every
+/// delete, so theirs says nothing about what was deleted since.
+const SCRUBBED: &str = "2";
+
+/// Put right what a build from before schema v3 or v4 did to a database that
+/// was already past them. 0.4.0 opens one without complaint, then adds ledger
+/// rows without counting them and deletes meetings without their asks. A
+/// database only this build has written to comes out unchanged.
+///
+/// Such a build also deletes without zeroing, so any trace of one has the file
+/// rewritten. One that only deleted a meeting with no asks leaves none here:
+/// [`Store::scrub_once`] goes by the pages that freed, and a meeting too short
+/// to free one is missed.
+fn mend_after_older_build(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    // The same two deletes as migration v4, for the same reasons.
+    let orphans = tx.execute(
+        "DELETE FROM asks WHERE session_id IS NOT NULL
+            AND session_id NOT IN (SELECT id FROM sessions)",
+        [],
+    )? + tx.execute(
+        "DELETE FROM summaries WHERE session_id NOT IN (SELECT id FROM sessions)",
+        [],
+    )?;
+    let uncounted: bool = tx.query_row(
+        "SELECT (SELECT COUNT(*) FROM egress)
+             <> (SELECT COALESCE(SUM(count), 0) FROM egress_totals)",
+        [],
+        |r| r.get(0),
+    )?;
+    if uncounted {
+        tx.execute_batch(
+            "DELETE FROM egress_totals;
+             INSERT INTO egress_totals(destination, who, count)
+                SELECT destination, COALESCE(host, provider), COUNT(*)
+                FROM egress GROUP BY destination, COALESCE(host, provider);",
+        )?;
+    }
+    tx.commit()?;
+    if orphans > 0 || uncounted {
+        flush_wal(conn);
+    }
+    Ok(())
+}
 
 /// Bring the schema up to date, all or nothing: every pending migration and
 /// its `user_version` stamp commit together, so a kill at any point leaves
@@ -400,22 +449,30 @@ impl Store {
         })
     }
 
-    /// Rewrite the file once, without what earlier deletes left in it.
-    /// `secure_delete` zeroes deleted text, but only since 0.5.0: what 0.4.x
-    /// deleted still sits in free pages and in the gaps of pages still in
-    /// use, readable with any hex viewer. VACUUM writes the file afresh from
-    /// the live rows, and from then on `secure_delete` keeps it clean, so
-    /// once is enough. Called by the engine at startup, as it needs the file
-    /// to itself and `auricle export` may run beside a daemon. Best effort:
-    /// if it fails, the file is as it was and the next start tries again.
+    /// Rewrite the file without what deletes left in it, once after each run
+    /// that deleted something. `secure_delete` zeroes deleted text, but only
+    /// since 0.5.0: what 0.4.x deleted still sits in free pages and in the gaps
+    /// of pages still in use, readable with any hex viewer. Even now a delete
+    /// can leave short fragments in such a gap: when SQLite moves rows between
+    /// pages it does not zero where they were. VACUUM writes the file afresh
+    /// from the live rows. Called by the engine at startup, as it needs the
+    /// file to itself and `auricle export` may run beside a daemon; a rewrite
+    /// at each delete would hold up a recording's writes. Best effort: if it
+    /// fails, the file is as it was and the next start tries again.
     pub(crate) fn scrub_once(&self) {
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap();
+        if let Err(e) = mend_after_older_build(&mut conn) {
+            eprintln!("auricle: could not check the database for an older build's changes: {e}");
+        }
+        // A rewrite leaves no page free and this build clears the setting when
+        // it deletes, so a free page beside the setting is another build's delete.
         let done = conn.query_row(
-            "SELECT COUNT(*) FROM settings WHERE key = ?1",
-            [SCRUBBED_SETTING],
-            |r| r.get::<_, i64>(0),
+            "SELECT EXISTS(SELECT 1 FROM settings WHERE key = ?1 AND value = ?2)
+                AND (SELECT freelist_count FROM pragma_freelist_count) = 0",
+            [SCRUBBED_SETTING, SCRUBBED],
+            |r| r.get::<_, bool>(0),
         );
-        if !matches!(done, Ok(0)) {
+        if !matches!(done, Ok(false)) {
             return;
         }
         if let Err(e) = conn.execute_batch("VACUUM") {
@@ -424,8 +481,8 @@ impl Store {
         }
         flush_wal(&conn);
         if let Err(e) = conn.execute(
-            "INSERT INTO settings(key, value) VALUES (?1, 'true')",
-            [SCRUBBED_SETTING],
+            "INSERT OR REPLACE INTO settings(key, value) VALUES (?1, ?2)",
+            [SCRUBBED_SETTING, SCRUBBED],
         ) {
             eprintln!("auricle: could not record the database rewrite: {e}");
         }
@@ -788,7 +845,8 @@ impl Store {
     /// [`meta_after_replace`]). Returns false, and writes nothing, when the
     /// session is gone.
     ///
-    /// Waits on the write connection, so call it off the async runtime.
+    /// Waits on the write connection and flushes the WAL, so call it off the
+    /// async runtime.
     pub fn replace_transcript(
         &self,
         id: &str,
@@ -844,6 +902,7 @@ impl Store {
             }
         }
         tx.commit().map_err(db_err)?;
+        flush_wal(&conn);
         Ok(true)
     }
 
@@ -1911,6 +1970,226 @@ mod tests {
             !on_disk(&path, b"sentinel"),
             "deleted text left in the file"
         );
+    }
+
+    #[test]
+    fn a_replaced_transcript_is_gone_from_the_files_on_disk() {
+        let path = temp_db("secure-replace");
+        let store = Store::open(&path).unwrap();
+        store
+            .create_session("s1", "t", 100, "old", &serde_json::json!({}))
+            .unwrap();
+        store
+            .insert_segment("s1", ChannelId::Mic, "You", 0, 1, "line sentinel", "old")
+            .unwrap();
+        flush_wal(&store.conn.lock().unwrap());
+        assert!(on_disk(&path, b"sentinel"), "precondition: text on disk");
+
+        let line = SegmentRow {
+            channel: 0,
+            speaker: "You".to_string(),
+            t_start_ms: 0,
+            t_end_ms: 1,
+            text: "line [redacted]".to_string(),
+            provider: "new".to_string(),
+        };
+        assert!(store
+            .replace_transcript("s1", "new", &[line], 0, 500)
+            .unwrap());
+        assert!(!on_disk(&path, b"sentinel"), "old text left in the file");
+    }
+
+    /// Delete "page sentinel" the way SQLite sometimes leaves a moved row:
+    /// its text stays in the gap of a page still in use.
+    fn leave_a_fragment(path: &Path) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(
+            "PRAGMA secure_delete = OFF;
+             INSERT INTO segments(session_id, channel, speaker, t_start_ms, t_end_ms, text, provider)
+                VALUES ('kept', 0, 'You', 0, 1, 'kept line', 'd'),
+                       ('kept', 0, 'You', 1, 2, 'page sentinel', 'd');
+             DELETE FROM segments WHERE text = 'page sentinel';
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+        assert!(
+            on_disk(path, b"page sentinel"),
+            "precondition: text on disk"
+        );
+    }
+
+    #[test]
+    fn what_a_delete_leaves_in_a_page_is_gone_after_the_next_start() {
+        type Delete = fn(&Store);
+        let deletes: [(&str, Delete); 4] = [
+            ("session", |s| assert!(s.delete_session("gone").unwrap())),
+            ("transcript", |s| {
+                assert!(s.replace_transcript("gone", "d", &[], 0, 1).unwrap())
+            }),
+            ("ask", |s| assert!(s.delete_ask(1).unwrap())),
+            ("old asks", |s| {
+                assert_eq!(s.delete_loose_asks_before(10).unwrap(), 1)
+            }),
+        ];
+        for (what, delete) in deletes {
+            let path = temp_db(&format!("fragment-{what}"));
+            {
+                let store = Store::open(&path).unwrap();
+                store.scrub_once();
+                for id in ["gone", "kept"] {
+                    store
+                        .create_session(id, "t", 100, "d", &serde_json::json!({}))
+                        .unwrap();
+                }
+                store.insert_ask(None, "q", None, "a", "ollama", 1).unwrap();
+                leave_a_fragment(&path);
+                delete(&store);
+            }
+
+            let store = Store::open(&path).unwrap();
+            store.scrub_once();
+            assert!(
+                !on_disk(&path, b"page sentinel"),
+                "{what}: deleted text left in the file"
+            );
+            let kept = "SELECT COUNT(*) FROM segments WHERE text = 'kept line'";
+            assert_eq!(count(&store, kept), 1, "{what}");
+        }
+    }
+
+    /// 0.4.0 opens a newer database without complaint. It writes ledger rows
+    /// with no totals, and deletes a meeting without its asks and without
+    /// zeroing the text.
+    #[test]
+    fn what_an_older_build_did_to_a_newer_database_is_put_right_at_the_next_start() {
+        let path = temp_db("older-build");
+        {
+            let store = Store::open(&path).unwrap();
+            store.scrub_once();
+            for id in ["gone", "kept"] {
+                store
+                    .create_session(id, "t", 100, "d", &serde_json::json!({}))
+                    .unwrap();
+            }
+            for ask in [Some("gone"), Some("kept"), None] {
+                store.insert_ask(ask, "q", None, "a", "ollama", 1).unwrap();
+            }
+            store
+                .insert_summary("gone", "minutes", "m", "c", 1)
+                .unwrap();
+            store
+                .record_egress(&EgressEntry {
+                    ts: 1,
+                    session_id: None,
+                    destination: "local",
+                    provider: "whisper-local",
+                    host: None,
+                    kind: "audio",
+                    items: None,
+                    detail: None,
+                })
+                .unwrap();
+        }
+        leave_a_fragment(&path);
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO egress(ts, destination, provider, host, kind)
+                    VALUES (2, 'cloud', 'groq', 'api.groq.com', 'summary');
+                 DELETE FROM sessions WHERE id = 'gone';",
+            )
+            .unwrap();
+
+        let store = Store::open(&path).unwrap();
+        store.scrub_once();
+
+        let mut totals = store.egress_totals().unwrap();
+        totals.sort_by(|a, b| a.who.cmp(&b.who));
+        let totals: Vec<_> = totals.iter().map(|t| (t.who.as_str(), t.count)).collect();
+        assert_eq!(totals, [("api.groq.com", 1), ("whisper-local", 1)]);
+        let asks = store.list_asks(None, 10, 0).unwrap();
+        let asks: Vec<_> = asks.iter().map(|a| a.session_id.as_deref()).collect();
+        assert_eq!(asks, [None, Some("kept")]);
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM summaries"), 0);
+        assert!(
+            !on_disk(&path, b"page sentinel"),
+            "deleted text left in the file"
+        );
+    }
+
+    /// 0.4.0 again, having only deleted a meeting: no ask is orphaned and no
+    /// send uncounted, but the meeting was long enough to free pages.
+    #[test]
+    fn a_long_meeting_an_older_build_deleted_is_gone_after_the_next_start() {
+        let path = temp_db("older-build-delete");
+        {
+            let store = Store::open(&path).unwrap();
+            for id in ["gone", "kept"] {
+                store
+                    .create_session(id, "t", 100, "d", &serde_json::json!({}))
+                    .unwrap();
+            }
+            store
+                .insert_segment("kept", ChannelId::Mic, "You", 0, 1, "kept line", "d")
+                .unwrap();
+            for i in 0..400 {
+                store
+                    .insert_segment("gone", ChannelId::Mic, "You", i, i + 1, "gone line", "d")
+                    .unwrap();
+            }
+            store.scrub_once();
+        }
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "PRAGMA secure_delete = OFF;
+                 DELETE FROM segments WHERE session_id = 'gone';
+                 DELETE FROM sessions WHERE id = 'gone';",
+            )
+            .unwrap();
+        assert!(on_disk(&path, b"gone line"), "precondition: text on disk");
+
+        let store = Store::open(&path).unwrap();
+        store.scrub_once();
+        assert!(
+            !on_disk(&path, b"gone line"),
+            "deleted text left in the file"
+        );
+        let kept = "SELECT COUNT(*) FROM segments WHERE text = 'kept line'";
+        assert_eq!(count(&store, kept), 1);
+    }
+
+    /// 0.5.2 to 0.5.9 recorded their one rewrite as `true` and deletes left
+    /// that alone, so nothing but the value says the file needs another.
+    #[test]
+    fn what_was_deleted_after_an_earlier_builds_rewrite_is_gone_after_the_upgrade() {
+        let path = temp_db("rewritten-earlier");
+        {
+            let store = Store::open(&path).unwrap();
+            store
+                .create_session("kept", "t", 100, "d", &serde_json::json!({}))
+                .unwrap();
+            store
+                .set_setting(SCRUBBED_SETTING, &serde_json::json!(true))
+                .unwrap();
+        }
+        leave_a_fragment(&path);
+
+        let store = Store::open(&path).unwrap();
+        assert_eq!(count(&store, "PRAGMA freelist_count"), 0, "precondition");
+        store.scrub_once();
+        assert!(
+            !on_disk(&path, b"page sentinel"),
+            "deleted text left in the file"
+        );
+
+        // Once is enough. VACUUM bumps the schema version, so a start with
+        // nothing to remove leaves that as it is.
+        let version = count(&store, "PRAGMA schema_version");
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        store.scrub_once();
+        assert_eq!(count(&store, "PRAGMA schema_version"), version);
     }
 
     /// As 0.4.x left it: no secure_delete, so the deleted line's text stays

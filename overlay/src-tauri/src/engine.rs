@@ -9,9 +9,12 @@
 //! Only an engine recorded there is ever restarted. Anything else on the
 //! port is someone's own `auricle serve`, or not Auricle at all.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
+
+use crate::listener;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -19,7 +22,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Where the engine executable was found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineExe {
-    /// Explicit override via the AURICLE_EXE environment variable.
+    /// Explicit override via the AURICLE_EXE environment variable, for
+    /// development builds only.
     EnvOverride(PathBuf),
     /// `auricle.exe` next to the overlay executable (the MSI sidecar).
     Adjacent(PathBuf),
@@ -72,11 +76,17 @@ pub enum Probe {
     Engine(serde_json::Value),
     /// Something answered, but it is not Auricle.
     Squatter,
+    /// The port is held by a program that isn't this Windows user's, so
+    /// nothing was asked of it.
+    Foreign,
     /// Nothing answered.
     Down,
 }
 
 pub async fn probe(client: &reqwest::Client, base_url: &str) -> Probe {
+    if listener::check(base_url).is_err() {
+        return Probe::Foreign;
+    }
     let Ok(resp) = client
         .get(format!("{base_url}/api/v1/health"))
         .timeout(Duration::from_millis(1500))
@@ -165,6 +175,65 @@ pub fn device_notice(event: &serde_json::Value) -> Option<(String, String)> {
     ))
 }
 
+/// The notice for transcript lines that could not be saved, from the engine's
+/// `save_failed` event. The engine tries them again, and only the user can
+/// make room. Keyed by session, apart from the notices above.
+fn unsaved_notice(event: &serde_json::Value) -> Option<(String, String)> {
+    if event["type"] != "save_failed" {
+        return None;
+    }
+    let session = event["session"].as_str()?;
+    let lines = match event["unsaved"].as_u64()? {
+        1 => "1 line".to_string(),
+        n => format!("{n} lines"),
+    };
+    Some((
+        format!("{session}/unsaved"),
+        format!(
+            "Auricle can't save the transcript of this meeting: {lines} so far. The disk may be \
+             full, so free some space. Auricle keeps trying, but lines still unsaved when the \
+             engine stops are lost."
+        ),
+    ))
+}
+
+/// A notice already given.
+pub struct Told {
+    at: Instant,
+    /// What it was about has passed, so the next one is news.
+    over: bool,
+}
+
+/// What to say about one of the engine's events, if anything. Once each, by
+/// `told`: every channel that stops sends its own. Lines saved after all
+/// end theirs, so that a later failure is heard about too, NOTICE_GAP apart:
+/// saving can fail on and off for a whole meeting.
+pub fn notice(
+    event: &serde_json::Value,
+    told: &mut HashMap<String, Told>,
+    now: Instant,
+) -> Option<String> {
+    let (key, notice) = transcription_notice(event)
+        .or_else(|| device_notice(event))
+        .or_else(|| unsaved_notice(event))?;
+    if event["unsaved"] == 0 {
+        if let Some(said) = told.get_mut(&key) {
+            said.over = true;
+        }
+        return None;
+    }
+    let hold = |said: &Told| !said.over || now.duration_since(said.at) < NOTICE_GAP;
+    if told.get(&key).is_some_and(hold) {
+        return None;
+    }
+    let said = Told {
+        at: now,
+        over: false,
+    };
+    told.insert(key, said);
+    Some(notice)
+}
+
 /// What to say when the engine died and is being started again. A recording
 /// does not survive that, and someone in a call would assume it carried on.
 pub fn crash_notice(was_recording: bool, last_error: &str) -> String {
@@ -184,6 +253,8 @@ pub fn tray_tooltip(probe: &Probe) -> &'static str {
     match probe {
         Probe::Engine(health) if health["state"] == "recording" => "Auricle Copilot: recording",
         Probe::Engine(health) if is_busy(health) => "Auricle Copilot: finishing a recording",
+        // Whoever started it: the pill shows only the hotkey's own.
+        Probe::Engine(health) if health["dictating"] == true => "Auricle Copilot: dictating",
         Probe::Engine(_) => "Auricle Copilot",
         _ => "Auricle Copilot: engine offline",
     }
@@ -253,20 +324,55 @@ fn exit_reason(status: ExitStatus, dir: &Path) -> String {
 }
 
 /// True when `pid` is a running `auricle.exe`. Matching the image name
-/// keeps a recycled pid from passing for the engine. `tasklist` costs a
-/// process, so this only runs while the engine is not answering.
+/// keeps a recycled pid from passing for the engine.
 #[cfg(windows)]
 pub fn is_engine_process(pid: u32) -> bool {
-    use std::os::windows::process::CommandExt;
-    Command::new("tasklist")
-        .args(["/NH", "/FO", "CSV", "/FI", &format!("PID eq {pid}")])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .is_ok_and(|out| {
-            String::from_utf8_lossy(&out.stdout)
-                .to_ascii_lowercase()
-                .starts_with("\"auricle.exe\"")
-        })
+    names_engine(exe_name(pid))
+}
+
+/// A process list Windows wouldn't give says nothing about the engine, which
+/// may be recording: only one that was read can call it gone.
+#[cfg(windows)]
+fn names_engine(exe: windows::core::Result<Option<String>>) -> bool {
+    match exe {
+        Ok(Some(name)) => name.eq_ignore_ascii_case("auricle.exe"),
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
+/// The exe name of process `pid`, if there is one. From the process list,
+/// which needs no access to the process itself.
+#[cfg(windows)]
+fn exe_name(pid: u32) -> windows::core::Result<Option<String>> {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the entry is sized as the calls require, and the snapshot is
+    // closed once read.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?;
+        let mut read = Process32FirstW(snapshot, &mut entry);
+        while read.is_ok() && entry.th32ProcessID != pid {
+            read = Process32NextW(snapshot, &mut entry);
+        }
+        let _ = CloseHandle(snapshot);
+        match read {
+            Ok(()) => {
+                let name = &entry.szExeFile;
+                let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+                Ok(Some(String::from_utf16_lossy(&name[..len])))
+            }
+            Err(e) if e.code() == ERROR_NO_MORE_FILES.to_hresult() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -313,14 +419,26 @@ pub fn owner(dir: &Path, probe: &Probe) -> Owned {
 /// How long the warning from a first Quit stays good for a second one.
 pub const QUIT_CONFIRM_WINDOW: Duration = Duration::from_secs(10);
 
+/// What a press of Quit finds on the engine port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seen {
+    Idle,
+    Recording,
+    /// No answer from it: an engine starved of CPU mid-recording gives none.
+    Silent,
+}
+
 /// What one press of Quit does.
 #[derive(Debug, PartialEq, Eq)]
 pub enum QuitStep {
-    /// Nothing of ours is recording: exit and leave the engine as it is.
+    /// Nothing of ours is recording, or the user was warned that an engine of
+    /// ours that won't answer may be: exit and leave the engine as it is.
     Exit,
     /// Our engine is recording: say so, and do nothing else yet.
     Warn,
-    /// The user was warned and chose Quit again.
+    /// Our engine is alive but silent, so it may be recording: say so.
+    WarnSilent,
+    /// The user was warned of the recording and chose Quit again.
     StopThenExit,
 }
 
@@ -330,22 +448,32 @@ pub enum QuitStep {
 /// never touched: whoever started it still has it.
 #[derive(Debug, Default)]
 pub struct QuitGuard {
-    warned_at: Option<Instant>,
+    /// When the last press warned, and about what.
+    warned: Option<(Instant, Seen)>,
 }
 
 impl QuitGuard {
     /// Judged afresh on every press, so a recording that ended or an engine
     /// that changed hands since the warning counts for what it is now.
-    pub fn press(&mut self, owned: Owned, recording: bool, now: Instant) -> QuitStep {
-        let warned_at = self.warned_at.take();
-        if owned != Owned::Alive || !recording {
+    pub fn press(&mut self, owned: Owned, seen: Seen, now: Instant) -> QuitStep {
+        let warned = self.warned.take();
+        if owned != Owned::Alive || seen == Seen::Idle {
             return QuitStep::Exit;
         }
-        if warned_at.is_some_and(|at| now.duration_since(at) <= QUIT_CONFIRM_WINDOW) {
-            return QuitStep::StopThenExit;
+        // Each warning says what a second press does, so it only counts for
+        // what it warned about.
+        let confirmed = warned.is_some_and(|(at, about)| {
+            about == seen && now.duration_since(at) <= QUIT_CONFIRM_WINDOW
+        });
+        if !confirmed {
+            self.warned = Some((now, seen));
         }
-        self.warned_at = Some(now);
-        QuitStep::Warn
+        match (seen, confirmed) {
+            (Seen::Silent, true) => QuitStep::Exit,
+            (Seen::Silent, false) => QuitStep::WarnSilent,
+            (_, true) => QuitStep::StopThenExit,
+            (_, false) => QuitStep::Warn,
+        }
     }
 }
 
@@ -360,6 +488,7 @@ pub async fn attach_or_spawn(
     match probe(client, base_url).await {
         Probe::Engine(_) => return Ok(Attach::Attached),
         Probe::Squatter => return Err(squatter_message(base_url)),
+        Probe::Foreign => return Err(listener::refusal(base_url)),
         Probe::Down => {}
     }
 
@@ -468,6 +597,9 @@ pub fn plan_update(probe: &Probe, owned: Owned) -> UpdatePlan {
         }
         (Probe::Engine(_), Owned::Alive) => UpdatePlan::StopOurs,
         (Probe::Engine(_), _) => UpdatePlan::Refuse(FOREIGN_ENGINE_BLOCKS_UPDATE),
+        (Probe::Foreign, Owned::No | Owned::Dead) => {
+            UpdatePlan::Refuse(OTHER_ACCOUNT_BLOCKS_UPDATE)
+        }
         (_, Owned::Alive) => UpdatePlan::Refuse(SILENT_ENGINE_BLOCKS_UPDATE),
         _ => UpdatePlan::Install,
     }
@@ -498,6 +630,12 @@ pub const FOREIGN_ENGINE_BLOCKS_UPDATE: &str =
     "an Auricle engine this overlay did not start is running, so it was left alone. Stop it \
      yourself with Ctrl+C in its terminal, or End task on auricle.exe in Task Manager's Details \
      tab, then choose Check for updates again";
+
+/// Possibly another user's recording, in the same installed auricle.exe.
+pub const OTHER_ACCOUNT_BLOCKS_UPDATE: &str =
+    "another account's program holds the engine's port, and it may be another Windows user's \
+     Auricle. Once they sign out, or choose Quit overlay in the tray and then End task on \
+     auricle.exe in Task Manager's Details tab, choose Check for updates again";
 
 pub const SILENT_ENGINE_BLOCKS_UPDATE: &str =
     "the engine is running but not answering, and it may be in the middle of a recording. Choose \
@@ -928,7 +1066,7 @@ pub(crate) mod tests {
     /// A live process named auricle.exe, which is all `is_engine_process`
     /// looks at.
     #[cfg(windows)]
-    fn engine_process(dir: &Path) -> std::process::Child {
+    pub(crate) fn engine_process(dir: &Path) -> std::process::Child {
         let system = std::env::var_os("SystemRoot").unwrap();
         let fake = dir.join("auricle.exe");
         std::fs::copy(PathBuf::from(system).join("System32/cmd.exe"), &fake).unwrap();
@@ -960,6 +1098,16 @@ pub(crate) mod tests {
 
         clear_pid(&dir);
         assert_eq!(owned(&dir), Owned::No);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_engine_is_not_called_gone_when_the_process_list_cannot_be_read() {
+        let failed = windows::core::Error::from(windows::Win32::Foundation::ERROR_BAD_LENGTH);
+        assert!(names_engine(Err(failed)));
+        assert!(names_engine(Ok(Some("Auricle.exe".to_string()))));
+        assert!(!names_engine(Ok(Some("explorer.exe".to_string()))));
+        assert!(!names_engine(Ok(None)));
     }
 
     fn answered(body: &str) -> Probe {
@@ -1006,15 +1154,15 @@ pub(crate) mod tests {
         let mut guard = QuitGuard::default();
         let now = Instant::now();
         for owned in [Owned::No, Owned::Dead] {
-            assert_eq!(guard.press(owned, true, now), QuitStep::Exit);
-            assert_eq!(guard.press(owned, true, now), QuitStep::Exit);
+            assert_eq!(guard.press(owned, Seen::Recording, now), QuitStep::Exit);
+            assert_eq!(guard.press(owned, Seen::Recording, now), QuitStep::Exit);
         }
     }
 
     #[test]
     fn quit_needs_no_confirm_when_ours_is_not_recording() {
         let mut guard = QuitGuard::default();
-        let step = guard.press(Owned::Alive, false, Instant::now());
+        let step = guard.press(Owned::Alive, Seen::Idle, Instant::now());
         assert_eq!(step, QuitStep::Exit);
     }
 
@@ -1022,10 +1170,13 @@ pub(crate) mod tests {
     fn a_second_quit_inside_the_window_stops_our_recording() {
         let mut guard = QuitGuard::default();
         let now = Instant::now();
-        assert_eq!(guard.press(Owned::Alive, true, now), QuitStep::Warn);
+        assert_eq!(
+            guard.press(Owned::Alive, Seen::Recording, now),
+            QuitStep::Warn
+        );
         let second = now + QUIT_CONFIRM_WINDOW;
         assert_eq!(
-            guard.press(Owned::Alive, true, second),
+            guard.press(Owned::Alive, Seen::Recording, second),
             QuitStep::StopThenExit
         );
     }
@@ -1034,13 +1185,54 @@ pub(crate) mod tests {
     fn a_second_quit_after_the_window_only_warns_again() {
         let mut guard = QuitGuard::default();
         let now = Instant::now();
-        assert_eq!(guard.press(Owned::Alive, true, now), QuitStep::Warn);
+        assert_eq!(
+            guard.press(Owned::Alive, Seen::Recording, now),
+            QuitStep::Warn
+        );
         let late = now + QUIT_CONFIRM_WINDOW + Duration::from_secs(1);
-        assert_eq!(guard.press(Owned::Alive, true, late), QuitStep::Warn);
+        assert_eq!(
+            guard.press(Owned::Alive, Seen::Recording, late),
+            QuitStep::Warn
+        );
         let again = late + Duration::from_secs(1);
         assert_eq!(
-            guard.press(Owned::Alive, true, again),
+            guard.press(Owned::Alive, Seen::Recording, again),
             QuitStep::StopThenExit
+        );
+    }
+
+    #[test]
+    fn a_silent_engine_of_ours_is_warned_about_then_left_running() {
+        let mut guard = QuitGuard::default();
+        let now = Instant::now();
+        assert_eq!(
+            guard.press(Owned::Alive, Seen::Silent, now),
+            QuitStep::WarnSilent
+        );
+        assert_eq!(guard.press(Owned::Alive, Seen::Silent, now), QuitStep::Exit);
+        for owned in [Owned::No, Owned::Dead] {
+            assert_eq!(guard.press(owned, Seen::Silent, now), QuitStep::Exit);
+        }
+    }
+
+    #[test]
+    fn a_warning_only_counts_for_what_it_warned_about() {
+        let mut guard = QuitGuard::default();
+        let now = Instant::now();
+        assert_eq!(
+            guard.press(Owned::Alive, Seen::Recording, now),
+            QuitStep::Warn
+        );
+        // It promised to stop the recording, which a silent engine can't be
+        // asked to do.
+        assert_eq!(
+            guard.press(Owned::Alive, Seen::Silent, now),
+            QuitStep::WarnSilent
+        );
+        // And this one promised to leave it running.
+        assert_eq!(
+            guard.press(Owned::Alive, Seen::Recording, now),
+            QuitStep::Warn
         );
     }
 
@@ -1048,19 +1240,28 @@ pub(crate) mod tests {
     fn a_failed_stop_needs_a_fresh_warning() {
         let mut guard = QuitGuard::default();
         let now = Instant::now();
-        guard.press(Owned::Alive, true, now);
-        guard.press(Owned::Alive, true, now);
-        assert_eq!(guard.press(Owned::Alive, true, now), QuitStep::Warn);
+        guard.press(Owned::Alive, Seen::Recording, now);
+        guard.press(Owned::Alive, Seen::Recording, now);
+        assert_eq!(
+            guard.press(Owned::Alive, Seen::Recording, now),
+            QuitStep::Warn
+        );
     }
 
     #[test]
     fn a_warning_does_not_carry_over_to_a_later_recording() {
         let mut guard = QuitGuard::default();
         let now = Instant::now();
-        assert_eq!(guard.press(Owned::Alive, true, now), QuitStep::Warn);
+        assert_eq!(
+            guard.press(Owned::Alive, Seen::Recording, now),
+            QuitStep::Warn
+        );
         // It ended, the user stayed, and another began inside the window.
-        assert_eq!(guard.press(Owned::Alive, false, now), QuitStep::Exit);
-        assert_eq!(guard.press(Owned::Alive, true, now), QuitStep::Warn);
+        assert_eq!(guard.press(Owned::Alive, Seen::Idle, now), QuitStep::Exit);
+        assert_eq!(
+            guard.press(Owned::Alive, Seen::Recording, now),
+            QuitStep::Warn
+        );
     }
 
     #[tokio::test]
@@ -1077,6 +1278,30 @@ pub(crate) mod tests {
             Probe::Squatter
         );
         assert_eq!(probe(&client, &closed_port()).await, Probe::Down);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn another_accounts_program_on_the_port_is_never_used() {
+        let base = listener::tests::NOT_OURS;
+        let client = reqwest::Client::new();
+        assert_eq!(probe(&client, base).await, Probe::Foreign);
+        assert!(!health_ok(&client, base).await);
+
+        // Neither attached to nor fought for the port.
+        let exe = EngineExe::EnvOverride(PathBuf::from("Z:/does/not/exist.exe"));
+        let dir = temp_dir("foreign");
+        let err = attach_or_spawn(&client, base, &exe, &dir)
+            .await
+            .unwrap_err();
+        assert!(err.contains("Another account's program"), "{err}");
+        assert!(err.contains("sign out"), "{err}");
+
+        let err = stop_for_update(&client, base, &dir, Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert_eq!(err, OTHER_ACCOUNT_BLOCKS_UPDATE);
+        assert!(err.contains("End task on auricle.exe"), "{err}");
     }
 
     #[test]
@@ -1140,6 +1365,63 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn lines_that_cannot_be_saved_are_told_once_until_they_are_saved() {
+        let event = |unsaved: u64| serde_json::json!({ "type": "save_failed", "session": "s1", "unsaved": unsaved });
+        let mut told = HashMap::new();
+        let start = Instant::now();
+        let first = notice(&event(1), &mut told, start).unwrap();
+        assert!(first.contains("can't save the transcript"), "{first}");
+        assert!(first.contains("1 line so far"), "{first}");
+        assert!(first.contains("disk may be full"), "{first}");
+        let later = start + NOTICE_GAP;
+        assert_eq!(notice(&event(2), &mut told, later), None);
+
+        // Saved after all, then it fails again: that is news.
+        assert_eq!(notice(&event(0), &mut told, later), None);
+        let again = notice(&event(3), &mut told, later).unwrap();
+        assert!(again.contains("3 lines so far"), "{again}");
+    }
+
+    #[test]
+    fn saving_that_fails_on_and_off_does_not_keep_taking_focus() {
+        let event = |unsaved: u64| serde_json::json!({ "type": "save_failed", "session": "s1", "unsaved": unsaved });
+        let mut told = HashMap::new();
+        let start = Instant::now();
+        // Half an hour of a line that fails and is saved 5 s later.
+        let notices = (0..180)
+            .map(|n| start + Duration::from_secs(n * 10))
+            .filter(|at| {
+                let failed = notice(&event(1), &mut told, *at);
+                notice(&event(0), &mut told, *at + Duration::from_secs(5));
+                failed.is_some()
+            })
+            .count();
+        assert_eq!(notices, 3);
+
+        // One held back is told once the gap is over, if it still fails.
+        let mut told = HashMap::new();
+        assert!(notice(&event(1), &mut told, start).is_some());
+        assert_eq!(notice(&event(0), &mut told, start), None);
+        assert_eq!(notice(&event(1), &mut told, start), None);
+        assert!(notice(&event(2), &mut told, start + NOTICE_GAP).is_some());
+    }
+
+    #[test]
+    fn each_kind_of_notice_is_told_once_per_session() {
+        let stopped = serde_json::json!({
+            "type": "transcription_stopped", "session": "s1", "message": "no key",
+        });
+        let unsaved = serde_json::json!({ "type": "save_failed", "session": "s1", "unsaved": 4 });
+        let mut told = HashMap::new();
+        let now = Instant::now();
+        assert!(notice(&stopped, &mut told, now).is_some());
+        assert_eq!(notice(&stopped, &mut told, now + NOTICE_GAP), None);
+        assert!(notice(&unsaved, &mut told, now).is_some());
+        let other = serde_json::json!({ "type": "error", "session": "s1", "message": "x" });
+        assert_eq!(notice(&other, &mut told, now), None);
+    }
+
+    #[test]
     fn a_crash_says_when_it_ended_a_recording() {
         let during = crash_notice(true, "panicked at x");
         assert!(during.contains("ended your recording"), "{during}");
@@ -1149,8 +1431,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_tray_tooltip_says_when_a_recording_runs() {
+    fn the_tray_tooltip_says_when_the_mic_is_in_use() {
         let health = |state: &str| Probe::Engine(serde_json::json!({ "state": state }));
+        assert_eq!(
+            tray_tooltip(&Probe::Engine(
+                serde_json::json!({ "state": "idle", "dictating": true })
+            )),
+            "Auricle Copilot: dictating"
+        );
         assert_eq!(tray_tooltip(&health("idle")), "Auricle Copilot");
         assert_eq!(
             tray_tooltip(&health("recording")),
@@ -1247,6 +1535,21 @@ pub(crate) mod tests {
             (Probe::Down, Owned::No, Install),
             (Probe::Down, Owned::Dead, Install),
             (Probe::Squatter, Owned::No, Install),
+            (
+                Probe::Foreign,
+                Owned::No,
+                Refuse(OTHER_ACCOUNT_BLOCKS_UPDATE),
+            ),
+            (
+                Probe::Foreign,
+                Owned::Dead,
+                Refuse(OTHER_ACCOUNT_BLOCKS_UPDATE),
+            ),
+            (
+                Probe::Foreign,
+                Owned::Alive,
+                Refuse(SILENT_ENGINE_BLOCKS_UPDATE),
+            ),
         ];
         for (probe, owned, plan) in cases {
             assert_eq!(plan_update(&probe, owned), plan, "{probe:?} {owned:?}");

@@ -328,12 +328,40 @@ describe('SessionMap', () => {
         turns: [turn(0, 'mic', 0, 100)],
         durationMs: 200,
         onPick: () => {},
-        lost: { ms: 100, channel: 'mic' },
+        lost: [{ ms: 100, channel: 'mic' }],
       }),
     );
 
     expect(markup).toContain('map-lost mic');
     expect(markup).toContain('Mic lost');
+    expect(markup).not.toContain('Audio lost');
+  });
+
+  it('breaks both lanes when both devices were lost, under one label if at once', () => {
+    const lostAt = (micMs: number, loopbackMs: number) =>
+      renderToStaticMarkup(
+        createElement(SessionMap, {
+          turns: [turn(0, 'mic', 0, 100)],
+          durationMs: 200,
+          onPick: () => {},
+          lost: [
+            { ms: micMs, channel: 'mic' },
+            { ms: loopbackMs, channel: 'loopback' },
+          ],
+        }),
+      );
+
+    const apart = lostAt(100, 150);
+    expect(apart).toContain('map-lost mic');
+    expect(apart).toContain('map-lost loopback');
+    expect(apart).toContain('Mic lost');
+    expect(apart).toContain('Audio lost');
+
+    const together = lostAt(100, 101);
+    expect(together).toContain('map-lost mic');
+    expect(together).toContain('map-lost loopback');
+    expect(together).toContain('Both lost');
+    expect(together).not.toContain('Mic lost');
   });
 
   it('draws nothing for a session with no timeline', () => {

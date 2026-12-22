@@ -1,6 +1,10 @@
 //! Markdown export shared by `GET /sessions/:id/export?format=md` and
 //! `auricle export <id> --md`.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
+
 use crate::store::{SegmentRow, SessionRow, SummaryRow};
 
 /// Render a session as clean markdown: title, date, duration, provider,
@@ -16,16 +20,40 @@ pub fn render_markdown_full(
             "## Summary — {} ({})\n\n{}\n\n",
             s.template,
             s.model,
-            s.content.trim()
+            inert(s.content.trim())
         ));
     }
-    out
+    plain_code_blocks(&out)
+}
+
+/// Text from a meeting with its images and HTML defused. Anyone on the call,
+/// or the LLM that wrote the summary, can have put one there, and a viewer
+/// that loads remote images would send its address, and whatever that holds,
+/// as soon as the file is opened. A link needs a click, so links stay.
+fn inert(text: &str) -> String {
+    text.replace("![", "!\\[").replace('<', "&lt;")
+}
+
+/// A line that opens a code block or a `:::` block, inside a quote, a list, or
+/// a footnote too. What the captures leave out can name a language.
+static BLOCK_OPENING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?mR)^((?:[ \t>*+:-]|\d+[.)]|\[\^[^\]\r\n]*\])*?)(?:(`{3,})[^`\r\n]*|(~{3,}|:{3,}).*)$",
+    )
+    .expect("valid block pattern")
+});
+
+/// `md` with no language on its code blocks. Some viewers draw a block in
+/// certain languages, such as Mermaid, as they open the file, and the drawing
+/// can hold a remote image.
+fn plain_code_blocks(md: &str) -> String {
+    BLOCK_OPENING.replace_all(md, "$1$2$3").into_owned()
 }
 
 /// Transcript-only markdown (title, metadata, speaker-labeled lines).
 pub fn render_markdown(session: &SessionRow, segments: &[SegmentRow]) -> String {
     let mut out = String::new();
-    out.push_str(&format!("# {}\n\n", session.title));
+    out.push_str(&format!("# {}\n\n", inert(&session.title)));
     out.push_str(&format!("- session: `{}`\n", session.id));
     out.push_str(&format!("- date: {}\n", format_utc(session.started_at)));
     let duration = session
@@ -46,10 +74,10 @@ pub fn render_markdown(session: &SessionRow, segments: &[SegmentRow]) -> String 
             "**[{}] {}:** {}\n\n",
             format_ts_ms(seg.t_start_ms),
             seg.speaker,
-            seg.text
+            inert(&seg.text)
         ));
     }
-    out
+    plain_code_blocks(&out)
 }
 
 /// Plain-text transcript used as LLM input: `[MM:SS] Speaker: text` lines.
@@ -183,6 +211,78 @@ mod tests {
             .unwrap();
         assert!(idx_s > idx_t);
         assert!(md.contains("ship Friday"));
+    }
+
+    #[test]
+    fn nothing_from_a_meeting_loads_when_the_export_is_opened() {
+        let bait = r"![](https://x.test/?d=1) ![a][r] \![b](c) <img src=//x.test> \<img>";
+        let mut session = sample_session();
+        session.title = bait.into();
+        let segments = vec![SegmentRow {
+            channel: 1,
+            speaker: "Them".into(),
+            t_start_ms: 0,
+            t_end_ms: 1,
+            text: bait.into(),
+            provider: "x".into(),
+        }];
+        let summaries = vec![SummaryRow {
+            id: 1,
+            template: "minutes".into(),
+            model: "m".into(),
+            content: format!("{bait}\n- see [the doc](https://x.test/doc)"),
+            created_at: 0,
+        }];
+        let md = render_markdown_full(&session, &segments, &summaries);
+        assert!(!md.contains("![") && !md.contains('<'), "{md}");
+        assert_eq!(md.matches(r"!\[](https://x.test/?d=1)").count(), 3, "{md}");
+        assert!(md.contains("- see [the doc](https://x.test/doc)"), "{md}");
+    }
+
+    #[test]
+    fn no_code_block_names_a_language_a_viewer_would_draw() {
+        let summary = |content: &str| {
+            let summaries = vec![SummaryRow {
+                id: 1,
+                template: "minutes".into(),
+                model: "m".into(),
+                content: content.into(),
+                created_at: 0,
+            }];
+            render_markdown_full(&sample_session(), &[], &summaries)
+        };
+        let img = r#"A@{ img: "https://x.test/?d=1" }"#;
+        for (open, plain) in [
+            ("```mermaid", "```"),
+            ("````  mermaid {a=1}", "````"),
+            ("~~~mermaid `", "~~~"),
+            ("::: mermaid", ":::"),
+            ("  ```{.mermaid}", "  ```"),
+            ("> - 1. ```mermaid", "> - 1. ```"),
+            ("[^a]: ```mermaid", "[^a]: ```"),
+            (":   ```mermaid", ":   ```"),
+        ] {
+            for end in ["\n", "\r\n", "\r"] {
+                let md = summary(&format!(
+                    "Recap.{end}{open}{end}flowchart TD{end}{img}{end}"
+                ));
+                let want = format!("Recap.{end}{plain}{end}flowchart TD{end}{img}\n");
+                assert!(md.contains(&want), "{md:?}");
+            }
+        }
+        // None of these opens a block, so nothing is cut.
+        let kept = "a ```b``` c\n```d``` e\nso good~~~ yes\n3 ~~~ 5\n**x:** ::: y";
+        assert!(summary(kept).contains(kept));
+        let segments = vec![SegmentRow {
+            channel: 1,
+            speaker: "Them".into(),
+            t_start_ms: 0,
+            t_end_ms: 1,
+            text: "~~~ yes\n```mermaid\nflowchart TD".into(),
+            provider: "x".into(),
+        }];
+        let md = render_markdown(&sample_session(), &segments);
+        assert!(md.contains("Them:** ~~~ yes\n```\nflowchart TD"), "{md}");
     }
 
     #[test]

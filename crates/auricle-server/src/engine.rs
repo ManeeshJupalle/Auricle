@@ -14,7 +14,7 @@ use auricle_capture::{drain_into, start_loopback, start_mic, CaptureConsumer, Mo
 use auricle_core::{AudioChunk, ChannelId, ChunkKind, Config, Error, Result, SttEvent};
 use auricle_pipeline::{
     Assembler, ChannelPipeline, PipelineConfig, PipelineEvent, SileroDetector, SpeechDetector,
-    Timeline,
+    Timeline, TranscriptEvent,
 };
 use auricle_stt::{SessionCfg, SttDrops, SttKind, SttProvider, SttSession};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -326,17 +326,18 @@ struct AudioRoute<'a> {
     dest: (&'static str, Option<String>),
 }
 
-/// The last local provider built, and the builds under way. Keys are
-/// "provider-id|model".
+/// The last local provider built, and the builds under way.
 #[derive(Default)]
 struct ProviderCache {
     /// Loading a whisper model reads 148–500 MB from disk; without this
-    /// every session start paid that again.
+    /// every session start paid that again. The key also says whether it uses
+    /// the graphics card.
     loaded: Mutex<Option<(String, Arc<dyn SttProvider>)>>,
-    /// One gate a key, held while that provider is built, so two starts never
-    /// load or download the same model side by side. A gate each, because a
-    /// first download given up on runs on for minutes, and a start with
-    /// another provider or model must not wait behind it.
+    /// One gate a "provider-id|model", held while that provider is built, so
+    /// two starts never load or download the same model side by side, whatever
+    /// else differs between them. A gate each, because a first download given
+    /// up on runs on for minutes, and a start with another provider or model
+    /// must not wait behind it.
     building: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -349,9 +350,10 @@ impl ProviderCache {
     }
 
     /// The provider for `key`: the one a build that got here first left, or
-    /// else what `build` makes.
+    /// else what `build` makes, one build of `model` at a time.
     async fn get_or_build(
         &self,
+        model: String,
         key: String,
         build: impl Future<Output = Result<Arc<dyn SttProvider>>>,
     ) -> Result<Arc<dyn SttProvider>> {
@@ -359,7 +361,7 @@ impl ProviderCache {
             .building
             .lock()
             .unwrap()
-            .entry(key.clone())
+            .entry(model)
             .or_default()
             .clone();
         let _building = gate.lock().await;
@@ -414,6 +416,7 @@ impl Drop for DictationSlot {
 struct SlotGuard {
     engine: Arc<Engine>,
     id: String,
+    control: SessionControl,
     disarmed: bool,
 }
 
@@ -421,6 +424,26 @@ impl Drop for SlotGuard {
     fn drop(&mut self) {
         if self.disarmed {
             return;
+        }
+        // The streams go before the slot does, as for a dictation. Whatever
+        // panicked may have held this lock, and a second panic here would end
+        // the process.
+        self.control
+            .handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        // Recovery would close its row at the next launch, and until then it
+        // would be listed with no end. A session dropped because the daemon is
+        // leaving is recovery's all the same. In a thread, as the store's lock
+        // may be what panicked.
+        if std::thread::panicking() {
+            let (store, id) = (self.engine.store.clone(), self.id.clone());
+            let closed = std::thread::spawn(move || {
+                store.end_session(&id, unix_secs())?;
+                store.set_session_meta(&id, "interrupted", &serde_json::json!(true))
+            });
+            let _ = closed.join();
         }
         self.engine.lifecycle.lock().unwrap().finish_stop(&self.id);
         // Clients can know of this session without having asked for it (via
@@ -430,6 +453,17 @@ impl Drop for SlotGuard {
             session: self.id.clone(),
         });
     }
+}
+
+/// The meetings whose lines are on their way to the database.
+#[derive(Default)]
+struct Unsaved {
+    /// How many lines of each it has not taken yet. A meeting is listed, with 0
+    /// for none, for as long as more may come; deleting it takes it off.
+    counts: Mutex<HashMap<String, usize>>,
+    /// Held while a line is written and while a meeting is deleted, so that no
+    /// line goes in once its meeting has gone.
+    writing: Mutex<()>,
 }
 
 pub struct Engine {
@@ -453,6 +487,7 @@ pub struct Engine {
     dictation: Mutex<Option<DictationHandle>>,
     /// The saved meeting being transcribed again, while one is.
     retranscription: Mutex<Option<Arc<retranscribe::Job>>>,
+    unsaved: Arc<Unsaved>,
     /// Holds the data root's lock for as long as this engine lives.
     _data_root_lock: std::fs::File,
 }
@@ -506,6 +541,7 @@ impl Engine {
             ask_history: Arc::default(),
             dictation: Mutex::new(None),
             retranscription: Mutex::new(None),
+            unsaved: Arc::default(),
             _data_root_lock: data_root_lock,
         }))
     }
@@ -567,6 +603,23 @@ impl Engine {
         }
     }
 
+    /// Whether a dictation has the mic, whoever started it. Not a value of
+    /// `lifecycle_state`, where a client takes anything but "idle" for a meeting.
+    pub fn dictating(&self) -> bool {
+        let lifecycle = self.lifecycle.lock().unwrap();
+        matches!(lifecycle.state(), crate::lifecycle::State::Dictating(_))
+    }
+
+    /// How many transcript lines of each meeting are still waiting to be saved,
+    /// for a client that missed a `save_failed`. A meeting with none is left out.
+    pub fn unsaved(&self) -> HashMap<String, usize> {
+        let counts = self.unsaved.counts.lock().unwrap();
+        let waiting = counts.iter().filter(|(_, unsaved)| **unsaved > 0);
+        waiting
+            .map(|(id, unsaved)| (id.clone(), *unsaved))
+            .collect()
+    }
+
     /// Refuse every start from here on. The daemon is leaving, so a session
     /// begun now would be cut off and recorded as a crash.
     pub(crate) fn begin_shutdown(&self) {
@@ -624,7 +677,12 @@ impl Engine {
                 _ => {}
             }
         }
-        let deleted = self.store.delete_session(id)?;
+        let deleted = {
+            let _writing = self.unsaved.writing.lock().unwrap();
+            let deleted = self.store.delete_session(id)?;
+            self.unsaved.counts.lock().unwrap().remove(id);
+            deleted
+        };
         self.ring.purge(id);
         self.ask_history.clear(id);
         Ok(deleted)
@@ -679,6 +737,11 @@ impl Engine {
             if active.as_deref() == Some(id.as_str()) {
                 continue;
             }
+            // Its audio is being read, and its lines are about to be written.
+            // The next sweep takes it.
+            if self.retranscription().is_some_and(|run| run.session == id) {
+                continue;
+            }
             // One meeting that won't go must not keep the rest past their date.
             match self.delete_session(&id) {
                 Ok(true) => sweep.deleted += 1,
@@ -729,6 +792,7 @@ impl Engine {
             let mut guard = SlotGuard {
                 engine: engine.clone(),
                 id: id.clone(),
+                control: control.clone(),
                 disarmed: false,
             };
             let outcome = engine.start_session_inner(&id, params, control).await;
@@ -986,6 +1050,7 @@ impl Engine {
             session_id.to_string(),
             provider.id().to_string(),
             self.store.clone(),
+            self.unsaved.clone(),
             self.important_tx.clone(),
             self.partial_tx.clone(),
             session_clock,
@@ -1001,20 +1066,45 @@ impl Engine {
             let mut guard = SlotGuard {
                 engine: engine.clone(),
                 id: session.clone(),
+                control,
                 disarmed: false,
             };
             // After the guard, so that a panic drops it first.
             let gpu = gpu;
+            // Without one of these tasks the meeting would go on looking
+            // recorded, with some or all of it saved nowhere.
+            let died = || {
+                let _ = engine.important_tx.send(WsEvent::Error {
+                    session: session.clone(),
+                    message: "part of the recording failed, so it was stopped; \
+                              what was saved until then is kept"
+                        .to_string(),
+                });
+                let _ = engine.stop_session(&session);
+            };
             let drive_tasks = async {
-                let mic_shed = mic_driver.await.unwrap_or_default();
-                let loop_shed = loop_driver.await.unwrap_or_default();
-                let _ = collector.await;
+                let (mic_shed, loop_shed, lines) = tokio::join!(
+                    joined(mic_driver, &died),
+                    joined(loop_driver, &died),
+                    joined(collector, &died),
+                );
                 for join in drain_joins {
                     let _ = tokio::task::spawn_blocking(move || join.join()).await;
                 }
-                HashMap::from([(ChannelId::Mic, mic_shed), (ChannelId::Loopback, loop_shed)])
+                let shed = HashMap::from([
+                    (ChannelId::Mic, mic_shed.unwrap_or_default()),
+                    (ChannelId::Loopback, loop_shed.unwrap_or_default()),
+                ]);
+                (shed, lines)
             };
-            let shed = watch_devices(
+            let mut devices = DeviceWatch {
+                store: engine.store.clone(),
+                important_tx: engine.important_tx.clone(),
+                session: session.clone(),
+                clock: session_clock,
+                left: capture_drops.len(),
+            };
+            let (shed, lines) = watch_devices(
                 drive_tasks,
                 DEVICE_POLL_INTERVAL,
                 || {
@@ -1024,13 +1114,7 @@ impl Engine {
                         .filter_map(|h| h.stream_error().map(|e| (h.channel, e)))
                         .collect()
                 },
-                |channel, message| {
-                    let _ = engine.important_tx.send(WsEvent::DeviceLost {
-                        session: session.clone(),
-                        channel: channel.to_string(),
-                        message,
-                    });
-                },
+                |channel, message| devices.report(channel, message),
             )
             .await;
             handles.lock().unwrap().clear(); // drop streams
@@ -1041,8 +1125,22 @@ impl Engine {
                     (*channel, (samples * 1000).div_ceil(*rate_hz as u64))
                 })
                 .collect();
-            engine.record_losses(&session, &capture_ms, &shed);
-            if let Err(e) = engine.store.end_session(&session, unix_secs()) {
+            let losses = dropped_record(&capture_ms, &shed);
+            let ended_at = unix_secs();
+            let end = || {
+                let (store, session, losses) =
+                    (engine.store.clone(), session.clone(), losses.clone());
+                store_write(move || record_end(&store, &session, ended_at, losses.as_ref()))
+            };
+            let mut ended = end().await;
+            for _ in 1..END_TRIES {
+                if ended.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(END_RETRY).await;
+                ended = end().await;
+            }
+            if let Err(e) = &ended {
                 let _ = engine.important_tx.send(WsEvent::Error {
                     session: session.clone(),
                     message: format!("persisting session end: {e}"),
@@ -1063,11 +1161,20 @@ impl Engine {
             crate::title::autotitle_session(
                 engine.store.clone(),
                 engine.cfg.clone(),
-                session,
+                session.clone(),
                 engine.important_tx.clone(),
             )
             .await;
             engine.titles_pending.fetch_sub(1, Ordering::SeqCst);
+            // What the database would not take at the stop it may take later,
+            // say once a full disk has been cleared.
+            while ended.is_err() {
+                tokio::time::sleep(SAVE_AGAIN_EVERY).await;
+                ended = end().await;
+            }
+            if let Some(lines) = lines {
+                lines.save_late(SAVE_AGAIN_EVERY).await;
+            }
         });
 
         Ok(())
@@ -1083,7 +1190,8 @@ impl Engine {
         events_id: &str,
     ) -> std::result::Result<Arc<dyn SttProvider>, StartError> {
         let whisper = &provider_cfg.stt.whisper_local;
-        let cache_key = format!("{provider_id}|{}|gpu={}", whisper.model, whisper.use_gpu);
+        let model_key = format!("{provider_id}|{}", whisper.model);
+        let cache_key = format!("{model_key}|gpu={}", whisper.use_gpu);
         let cached = self.providers.get(&cache_key);
         let provider: Arc<dyn SttProvider> = match (&self.provider_override, cached) {
             (Some(p), _) => p.clone(),
@@ -1126,7 +1234,7 @@ impl Engine {
                     let providers = self.providers.clone();
                     async move {
                         let build = auricle_stt::create_provider(&id, &cfg, &models_dir);
-                        providers.get_or_build(cache_key, build).await
+                        providers.get_or_build(model_key, cache_key, build).await
                     }
                 });
                 let created = load.await.unwrap_or_else(|e| {
@@ -1274,7 +1382,17 @@ impl Engine {
             .create_session(session_id, &title, unix_secs(), route.provider_id, &meta)
             .map_err(StartError::Internal)?;
         // Only now: streams parked in the control would outlive a failed start.
-        control.handles.lock().unwrap().extend(streams);
+        {
+            let mut handles = control.handles.lock().unwrap();
+            handles.extend(streams);
+            // A stop that landed while they opened found none of them to pause.
+            // Its flag goes up before it takes this lock, so none is missed.
+            if control.stop.load(Ordering::Relaxed) {
+                for h in handles.iter() {
+                    let _ = h.pause();
+                }
+            }
+        }
         Ok(OpenCapture {
             title,
             clock: session_clock,
@@ -1318,7 +1436,7 @@ impl Engine {
     ) -> std::result::Result<DictationStarted, StartError> {
         let id = format!("d{:x}", unix_ms());
         let (end_tx, end_rx) = oneshot::channel();
-        let (outcome_tx, outcome_rx) = oneshot::channel();
+        let (mut outcome_tx, outcome_rx) = oneshot::channel();
         let control = {
             // Held across taking the slot, so that a stop landing any time
             // after finds this dictation's handle, never none and never an
@@ -1351,7 +1469,7 @@ impl Engine {
                 gpu: None,
             };
             let outcome = engine
-                .run_dictation(slot, params, control, end_rx, started_tx)
+                .run_dictation(slot, params, control, end_rx, started_tx, &mut outcome_tx)
                 .await;
             let _ = outcome_tx.send(outcome);
         });
@@ -1369,7 +1487,8 @@ impl Engine {
     /// freed before anyone hears how it went.
     ///
     /// The mic opens only for a caller still waiting to hear that it has. One
-    /// that went away gets a cancel: no audio is taken, and none is sent.
+    /// that went away gets a cancel: no audio is taken, and none is sent. So does
+    /// one that goes away while it waits for the text.
     async fn run_dictation(
         self: &Arc<Self>,
         mut slot: DictationSlot,
@@ -1377,6 +1496,7 @@ impl Engine {
         control: SessionControl,
         mut end: oneshot::Receiver<End>,
         mut started: StartReply,
+        outcome: &mut oneshot::Sender<Outcome>,
     ) -> Outcome {
         let id = slot.id.clone();
         let id = id.as_str();
@@ -1478,7 +1598,7 @@ impl Engine {
             }
         };
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-        let drive = tokio::spawn(drive_channel(
+        let mut drive = tokio::spawn(drive_channel(
             batch_rx,
             pipeline,
             session,
@@ -1486,7 +1606,7 @@ impl Engine {
             ev_tx,
             clock,
         ));
-        let heard = tokio::spawn(collect_dictation(
+        let mut heard = tokio::spawn(collect_dictation(
             ev_rx,
             id.to_string(),
             self.partial_tx.clone(),
@@ -1495,10 +1615,10 @@ impl Engine {
 
         let cap = tokio::time::sleep(limit);
         tokio::pin!(cap);
-        let ended = tokio::select! {
-            end = &mut end => end.unwrap_or(End::Cancel),
+        let (ended, capped) = tokio::select! {
+            end = &mut end => (end.unwrap_or(End::Cancel), false),
             // The cap behaves like a stop, and its text waits for one.
-            () = &mut cap => End::Stop,
+            () = &mut cap => (End::Stop, true),
         };
         if matches!(ended, End::Stop) && !cap.is_elapsed() {
             tokio::select! {
@@ -1508,27 +1628,40 @@ impl Engine {
         }
         let duration_ms = clock.elapsed().as_millis() as u64;
         self.end_dictation_capture(id);
-        let outcome = match ended {
-            End::Cancel => {
+        let mic_lost = {
+            let handles = control.handles.lock().unwrap();
+            handles.iter().any(|h| h.stream_error().is_some())
+        };
+        let settled = match ended {
+            End::Cancel => None,
+            End::Stop => {
+                // The drive flushes the last chunk and waits for its text,
+                // within its own bounds.
+                let settled = async { ((&mut drive).await, (&mut heard).await) };
+                tokio::select! {
+                    settled = settled => Some(settled),
+                    // After the cap, the caller's own stop or cancel is still
+                    // to come.
+                    Ok(End::Cancel) = &mut end, if capped => None,
+                    // Whoever asked for the text has stopped waiting for it.
+                    () = outcome.closed() => None,
+                }
+            }
+        };
+        let outcome = match settled {
+            None => {
                 // Dropped unfinished, the session sends nothing it still holds.
                 drive.abort();
                 heard.abort();
                 Outcome::Cancelled
             }
-            // The drive flushes the last chunk and waits for its text, within
-            // its own bounds.
-            End::Stop => {
-                let drive = drive.await.map(|end| end.shed);
-                match heard.await {
-                    Ok((text, Some(error))) if text.is_empty() => Outcome::Failed(error),
-                    Ok((text, error)) => Outcome::Heard {
-                        text,
-                        duration_ms,
-                        missing: missing_words(&drive, error.is_some()),
-                    },
-                    Err(e) => Outcome::Failed(format!("dictation task failed: {e}")),
-                }
-            }
+            Some((_, Ok((text, Some(error))))) if text.is_empty() => Outcome::Failed(error),
+            Some((drive, Ok((text, error)))) => Outcome::Heard {
+                text,
+                duration_ms,
+                missing: missing_words(&drive.map(|end| end.shed), error.is_some(), mic_lost),
+            },
+            Some((_, Err(e))) => Outcome::Failed(format!("dictation task failed: {e}")),
         };
         if let Some(drain) = drain {
             let _ = tokio::task::spawn_blocking(move || drain.join()).await;
@@ -1702,7 +1835,8 @@ impl Engine {
     /// Stop the dictation and wait for its text: the mic stays open a moment
     /// for the last word, then the last chunk is flushed and transcribed, and
     /// polished if `dictation_polish` is on. After the cap has stopped it, this
-    /// collects the text the cap left. With `id`, only that dictation.
+    /// collects the text the cap left. Dropped before it answers, it cancels: no
+    /// one is left to take the text. With `id`, only that dictation.
     pub async fn stop_dictation(
         &self,
         id: Option<&str>,
@@ -1762,30 +1896,51 @@ impl Engine {
         let _ = tokio::time::timeout(DICTATION_WAIT, outcome).await;
         Ok(id)
     }
+}
 
-    /// Put what the session lost on record, so a hole in the transcript can
-    /// be told apart from silence after the live warnings are gone.
-    fn record_losses(
-        &self,
-        session: &str,
-        capture_ms: &HashMap<ChannelId, u64>,
-        shed: &HashMap<ChannelId, SttDrops>,
-    ) {
-        let Some(serde_json::Value::Object(dropped)) = dropped_record(capture_ms, shed) else {
-            return;
-        };
-        // Per channel: `bleed_finals` shares this object and isn't ours to replace.
-        for (channel, record) in &dropped {
-            let key = format!("dropped.{channel}");
-            if let Err(e) = self.store.set_session_meta(session, &key, record) {
-                let _ = self.important_tx.send(WsEvent::Error {
-                    session: session.to_string(),
-                    message: format!("persisting dropped audio: {e}"),
-                });
-                return;
-            }
-        }
+/// Tries at recording a meeting's end before it is announced as stopped, and
+/// the pause between them. A row with no end is one the retention sweep skips.
+const END_TRIES: usize = 3;
+const END_RETRY: Duration = Duration::from_millis(500);
+/// How often what a stopped meeting could not save is tried again.
+const SAVE_AGAIN_EVERY: Duration = Duration::from_secs(5);
+
+/// Write to the store off the async workers: a locked database holds a write
+/// for 5 s before refusing it. Not `api::off_runtime`, whose few slots are
+/// shared with searches, as a transcript must not wait behind those.
+async fn store_write<T: Send + 'static>(
+    write: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(write)
+        .await
+        .map_err(|e| Error::Io(std::io::Error::other(format!("store task failed: {e}"))))?
+}
+
+/// Put on record when a session ended and what it lost, so a hole in the
+/// transcript can be told apart from silence after the live warnings are gone.
+/// Doing it twice changes nothing.
+fn record_end(
+    store: &Store,
+    session: &str,
+    ended_at: i64,
+    losses: Option<&serde_json::Value>,
+) -> Result<()> {
+    store.end_session(session, ended_at)?;
+    // Per channel: `bleed_finals` shares this object and isn't ours to replace.
+    for (channel, record) in losses.and_then(|l| l.as_object()).into_iter().flatten() {
+        store.set_session_meta(session, &format!("dropped.{channel}"), record)?;
     }
+    Ok(())
+}
+
+/// What `task` returned. If it panicked, `died` hears of it there and then,
+/// not once whatever runs beside it has ended.
+async fn joined<T>(task: tokio::task::JoinHandle<T>, died: impl Fn()) -> Option<T> {
+    let ended = task.await.ok();
+    if ended.is_none() {
+        died();
+    }
+    ended
 }
 
 /// How often a first-run model download reports how far it has got.
@@ -1835,8 +1990,8 @@ async fn report_download_progress(
 
 /// Per-channel loss summary for session meta, or None for a clean session.
 /// `capture_ms` is audio the ring buffer overflowed; `stt_chunks` is chunks
-/// the STT session shed, and `stt_finals` the finals among them: transcript
-/// actually lost, where an interim is only a partial skipped.
+/// the STT session shed or failed on, and `stt_finals` the finals among them:
+/// transcript actually lost, where an interim is only a partial skipped.
 fn dropped_record(
     capture_ms: &HashMap<ChannelId, u64>,
     shed: &HashMap<ChannelId, SttDrops>,
@@ -1908,6 +2063,53 @@ async fn watch_devices<T>(
     result
 }
 
+/// Announces and records a meeting's device going away, as `TranscriptionWatch`
+/// does its transcription: as an event for whoever is watching now, and in the
+/// session's meta for whoever opens it later, where the missing side would
+/// pass for silence.
+struct DeviceWatch {
+    store: Arc<Store>,
+    important_tx: broadcast::Sender<WsEvent>,
+    session: String,
+    clock: Instant,
+    /// The sides whose device is still there.
+    left: usize,
+}
+
+impl DeviceWatch {
+    fn report(&mut self, channel: ChannelId, mut message: String) {
+        self.left = self.left.saturating_sub(1);
+        // Said, and no more: ending the meeting is up to its user.
+        if self.left == 0 {
+            message = format!(
+                "{}, and nothing else is being recorded",
+                message.trim_end_matches('.')
+            );
+        }
+        let record = serde_json::json!({
+            "at_ms": self.clock.elapsed().as_millis() as u64,
+            "message": message,
+        });
+        let _ = self.important_tx.send(WsEvent::DeviceLost {
+            session: self.session.clone(),
+            channel: channel.to_string(),
+            message,
+        });
+        // Off the runtime, as a locked database holds a write for seconds.
+        let (store, session) = (self.store.clone(), self.session.clone());
+        let important_tx = self.important_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let key = format!("device_lost.{channel}");
+            if let Err(e) = store.set_session_meta(&session, &key, &record) {
+                let _ = important_tx.send(WsEvent::Error {
+                    session,
+                    message: format!("saving that a device was lost: {e}"),
+                });
+            }
+        });
+    }
+}
+
 fn map_device_err(e: Error) -> StartError {
     match &e {
         Error::DeviceNotFound { .. } | Error::NoDefaultDevice(_) => {
@@ -1968,8 +2170,10 @@ const MAX_TRACK_SAMPLES: u64 = 36 * SAMPLES_PER_HOUR;
 /// `Err` carries the notice for the user, and means this track is over.
 type WavResult = std::result::Result<(), String>;
 
+/// A disk that fails the audio may fail the transcript too, so this promises
+/// nothing about that one.
 fn wav_failed(e: hound::Error) -> String {
-    format!("retained audio stopped, the transcript continues: {e}")
+    format!("retained audio stopped: {e}")
 }
 
 fn ms_to_samples(ms: u64) -> u64 {
@@ -2148,6 +2352,17 @@ struct VuSink {
 
 const VU_INTERVAL: Duration = Duration::from_millis(100);
 
+/// Runs its closure if a panic is what drops it.
+struct OnPanic<F: Fn()>(F);
+
+impl<F: Fn()> Drop for OnPanic<F> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            (self.0)();
+        }
+    }
+}
+
 /// Drain thread: ring buffer → resampler → batch channel (+ optional
 /// retained WAV, + VU events). Mirrors the Phase 2 CLI drain.
 // `clock` gives milliseconds since the session started. It is a function and
@@ -2163,15 +2378,23 @@ fn spawn_drain<W: Write + Seek + Send + 'static>(
     errors: broadcast::Sender<WsEvent>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let Ok(mut resampler) = MonoResampler::new(c.native_rate_hz, TARGET_RATE_HZ) else {
-            return;
-        };
         let channel_name = c.channel.to_string();
         let report = |message: String| {
             let _ = errors.send(WsEvent::Error {
                 session: vu.session.clone(),
                 message: format!("{channel_name}: {message}"),
             });
+        };
+        // Whoever reads `tx` would take a panic for the ordinary end of capture.
+        let _fault = OnPanic(|| {
+            report("this side is no longer being recorded: its capture failed".to_string())
+        });
+        let mut resampler = match MonoResampler::new(c.native_rate_hz, TARGET_RATE_HZ) {
+            Ok(resampler) => resampler,
+            Err(e) => {
+                report(format!("this side is not being recorded: {e}"));
+                return;
+            }
         };
         let mut scratch: Vec<f32> = Vec::new();
         let mut out: Vec<f32> = Vec::new();
@@ -2211,7 +2434,8 @@ fn spawn_drain<W: Write + Seek + Send + 'static>(
                 }
                 sq_count += scratch.len();
                 out.clear();
-                if resampler.process(&scratch, &mut out).is_err() {
+                if let Err(e) = resampler.process(&scratch, &mut out) {
+                    report(format!("this side is no longer being recorded: {e}"));
                     break;
                 }
                 if !out.is_empty() {
@@ -2493,7 +2717,7 @@ impl TranscriptionWatch {
 /// never be polled together, and anything awaiting `finish()` alone leaves
 /// finished text unread. But every `finish()` tells its worker to wind down on
 /// first poll and then only waits for it, so it gets a short `grace`: past
-/// that the future is dropped (the worker lives on, detached) and its output
+/// that the future is dropped (the session keeps the worker) and its output
 /// is read here until the channel closes or `finish_timeout` runs out.
 async fn settle_session(
     session: &mut dyn SttSession,
@@ -2532,7 +2756,7 @@ async fn settle_session(
     }
     if !finished {
         // Abandon the wedged session so the stop can complete; its worker
-        // task dies with the process.
+        // ends when the session is dropped.
         let _ = ev_tx.send((
             channel,
             SttEvent::Error(format!(
@@ -2557,17 +2781,21 @@ fn dictation_pipeline() -> PipelineConfig {
 }
 
 /// Why a dictation's text may have holes, in plain words, from how its drive
-/// ended and whether its STT reported an error; `None` if nothing was lost.
+/// ended, whether its STT reported an error, and whether the mic went away;
+/// `None` if nothing was lost.
 fn missing_words(
     drive: &std::result::Result<SttDrops, tokio::task::JoinError>,
     errored: bool,
+    mic_lost: bool,
 ) -> Option<String> {
     let why = match drive {
+        // The count is of both, so the reason has to cover both.
         Ok(drops) if drops.finals > 0 => {
-            "transcription fell behind and dropped some of what was said"
+            "transcription fell behind or failed, so some of what was said is missing"
         }
         Err(_) => "transcription stopped partway, so some of what was said may be missing",
         _ if errored => "transcription hit an error, so some of what was said may be missing",
+        _ if mic_lost => "the microphone was lost, so some of what was said may be missing",
         _ => return None,
     };
     Some(why.to_string())
@@ -2608,22 +2836,147 @@ async fn collect_dictation(
     (text, error)
 }
 
+/// A meeting's lines on their way to the database. One it won't take, on a full
+/// disk or behind another program's lock, is kept with those that follow it and
+/// tried again, so that it is saved late instead of never.
+struct LineSaver {
+    store: Arc<Store>,
+    /// Where its count is kept for the rest of the engine.
+    shared: Arc<Unsaved>,
+    important_tx: broadcast::Sender<WsEvent>,
+    session: String,
+    provider: String,
+    /// Oldest first.
+    unsaved: VecDeque<TranscriptEvent>,
+    /// How many of them clients last heard of.
+    told: usize,
+    /// Until then a new line only joins the others.
+    retry_at: Instant,
+}
+
+impl LineSaver {
+    /// Save `line`, behind any still unsaved.
+    async fn add(&mut self, line: TranscriptEvent) {
+        self.unsaved.push_back(line);
+        if Instant::now() >= self.retry_at {
+            self.save().await;
+        } else {
+            self.tell();
+        }
+    }
+
+    /// Save the lines still unsaved, up to the first that fails.
+    async fn save(&mut self) {
+        let began = Instant::now();
+        while let Some(line) = self.unsaved.front().cloned() {
+            let (store, shared, session, provider) = (
+                self.store.clone(),
+                self.shared.clone(),
+                self.session.clone(),
+                self.provider.clone(),
+            );
+            let saved = store_write(move || {
+                let _writing = shared.writing.lock().unwrap();
+                if !shared.counts.lock().unwrap().contains_key(&session) {
+                    return Ok(false);
+                }
+                store.insert_segment(
+                    &session,
+                    line.channel,
+                    &line.speaker,
+                    line.t_start_ms as i64,
+                    line.t_end_ms as i64,
+                    &line.text,
+                    &provider,
+                )?;
+                Ok(true)
+            })
+            .await;
+            match saved {
+                Ok(true) => {
+                    self.unsaved.pop_front();
+                }
+                // The meeting was deleted, and its lines go with it.
+                Ok(false) => {
+                    self.unsaved.clear();
+                    return;
+                }
+                Err(e) => {
+                    if self.told == 0 {
+                        eprintln!("a transcript line could not be saved yet, trying again: {e}");
+                    }
+                    // A locked database takes its time to refuse. A break as long
+                    // keeps the live transcript from falling ever further behind.
+                    self.retry_at = Instant::now() + began.elapsed();
+                    break;
+                }
+            }
+        }
+        self.tell();
+    }
+
+    /// Say how many lines are unsaved, if that has changed.
+    fn tell(&mut self) {
+        if self.told != self.unsaved.len() {
+            self.told = self.unsaved.len();
+            if let Some(count) = self.shared.counts.lock().unwrap().get_mut(&self.session) {
+                *count = self.told;
+            }
+            let _ = self.important_tx.send(WsEvent::SaveFailed {
+                session: self.session.clone(),
+                unsaved: self.told,
+            });
+        }
+    }
+
+    /// Keep trying once the meeting is over, until every line is saved or the
+    /// meeting is deleted. It is not transcribed again before that.
+    async fn save_late(mut self, every: Duration) {
+        while !self.unsaved.is_empty() {
+            tokio::time::sleep(every).await;
+            self.save().await;
+        }
+    }
+}
+
+impl Drop for LineSaver {
+    fn drop(&mut self) {
+        // Whatever is left of it now is lost, so nothing is waiting any more.
+        if let Ok(mut counts) = self.shared.counts.lock() {
+            counts.remove(&self.session);
+        }
+    }
+}
+
 /// Single consumer for both channels: assembles (dedup, speaker tags),
-/// persists finals, broadcasts finals + partials + errors.
+/// persists finals, broadcasts finals + partials + errors. Returns the lines
+/// it could not save.
 #[allow(clippy::too_many_arguments)]
 async fn collect_events(
     mut ev_rx: mpsc::UnboundedReceiver<(ChannelId, SttEvent)>,
     session_id: String,
     provider_id: String,
     store: Arc<Store>,
+    unsaved: Arc<Unsaved>,
     important_tx: broadcast::Sender<WsEvent>,
     partial_tx: broadcast::Sender<WsEvent>,
     session_clock: Instant,
     redact_pii: bool,
     drop_mic_bleed: bool,
-) {
+) -> LineSaver {
     let mut assembler = Assembler::new(&session_id);
     assembler.set_drop_mic_bleed(drop_mic_bleed);
+    unsaved.counts.lock().unwrap().insert(session_id.clone(), 0);
+    let mut lines = LineSaver {
+        store: store.clone(),
+        shared: unsaved,
+        important_tx: important_tx.clone(),
+        session: session_id.clone(),
+        provider: provider_id,
+        unsaved: VecDeque::new(),
+        told: 0,
+        retry_at: Instant::now(),
+    };
     while let Some((channel, ev)) = ev_rx.recv().await {
         if let SttEvent::Error(message) = &ev {
             let _ = important_tx.send(WsEvent::Error {
@@ -2651,20 +3004,7 @@ async fn collect_events(
             t.text = crate::redact::redact(&t.text);
         }
         if t.is_final {
-            if let Err(e) = store.insert_segment(
-                &session_id,
-                t.channel,
-                &t.speaker,
-                t.t_start_ms as i64,
-                t.t_end_ms as i64,
-                &t.text,
-                &provider_id,
-            ) {
-                let _ = important_tx.send(WsEvent::Error {
-                    session: session_id.clone(),
-                    message: format!("persisting segment: {e}"),
-                });
-            }
+            lines.add(t.clone()).await;
             let _ = important_tx.send(WsEvent::Final {
                 session: session_id.clone(),
                 channel: t.channel.to_string(),
@@ -2685,14 +3025,17 @@ async fn collect_events(
             });
         }
     }
+    // No new line will come to try these again.
+    lines.save().await;
     // A hole left by the filter must be tellable from speech never heard.
     let bleed_finals = assembler.bleed_finals();
     if bleed_finals > 0 {
-        let saved = store.set_session_meta(
-            &session_id,
-            "dropped.bleed_finals",
-            &serde_json::Value::from(bleed_finals),
-        );
+        let id = session_id.clone();
+        let saved = store_write(move || {
+            let count = serde_json::Value::from(bleed_finals);
+            store.set_session_meta(&id, "dropped.bleed_finals", &count)
+        })
+        .await;
         if let Err(e) = saved {
             let _ = important_tx.send(WsEvent::Error {
                 session: session_id.clone(),
@@ -2700,6 +3043,7 @@ async fn collect_events(
             });
         }
     }
+    lines
 }
 
 #[cfg(test)]
@@ -3177,6 +3521,57 @@ mod tests {
     }
 
     #[test]
+    fn a_side_that_cannot_be_resampled_says_so() {
+        let (_ring, mut capture) = ring_capture();
+        capture.native_rate_hz = 0;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (errors, mut reported) = broadcast::channel(IMPORTANT_CAPACITY);
+        ends_soon(spawn_drain(
+            capture,
+            Arc::default(),
+            || 0,
+            tx,
+            None::<RetainedAudio>,
+            vu_sink(),
+            errors,
+        ));
+
+        let Ok(WsEvent::Error { session, message }) = reported.try_recv() else {
+            panic!("the side went without a word");
+        };
+        assert_eq!(session, "s1");
+        assert!(message.starts_with("loopback: "), "{message}");
+        assert!(message.contains("not being recorded"), "{message}");
+    }
+
+    #[test]
+    fn a_side_whose_thread_panics_says_so() {
+        let (mut ring, capture) = ring_capture();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (errors, mut reported) = broadcast::channel(IMPORTANT_CAPACITY);
+        let drain = spawn_drain(
+            capture,
+            Arc::default(),
+            || panic!("a fault in the drain thread"),
+            tx,
+            None::<RetainedAudio>,
+            vu_sink(),
+            errors,
+        );
+        push_batch(&mut ring);
+        // All its driver sees: the audio is over.
+        assert!(rx.blocking_recv().is_none());
+        assert!(drain.join().is_err(), "it did not panic");
+
+        let Ok(WsEvent::Error { session, message }) = reported.try_recv() else {
+            panic!("the side went without a word");
+        };
+        assert_eq!(session, "s1");
+        assert!(message.starts_with("loopback: "), "{message}");
+        assert!(message.contains("no longer being recorded"), "{message}");
+    }
+
+    #[test]
     fn a_hard_kill_leaves_a_readable_file() {
         let (mut wav, path) = retained("kill");
         for i in 0..700u64 {
@@ -3266,6 +3661,54 @@ mod tests {
         )
         .await;
         assert_eq!(*reports.lock().unwrap(), vec![ChannelId::Loopback]);
+    }
+
+    #[tokio::test]
+    async fn a_lost_device_stays_on_the_meetings_record() {
+        let (engine, _db) = meeting_engine("device-lost");
+        let store = engine.store();
+        let (important_tx, mut important) = broadcast::channel(IMPORTANT_CAPACITY);
+        let mut devices = DeviceWatch {
+            store: store.clone(),
+            important_tx,
+            session: "s1".to_string(),
+            clock: Instant::now(),
+            left: 2,
+        };
+        devices.report(ChannelId::Mic, "unplugged.".to_string());
+        devices.report(ChannelId::Loopback, "unplugged.".to_string());
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let lost = loop {
+            let lost = store.get_session("s1").unwrap().unwrap().meta["device_lost"].clone();
+            if lost["mic"].is_object() && lost["loopback"].is_object() {
+                break lost;
+            }
+            assert!(Instant::now() < deadline, "never recorded: {lost}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert!(lost["mic"]["at_ms"].is_u64(), "{lost}");
+        assert_eq!(lost["mic"]["message"], "unplugged.");
+        // With the last one gone there is more to say, there and live.
+        let nothing_left = "unplugged, and nothing else is being recorded";
+        assert_eq!(lost["loopback"]["message"], nothing_left);
+        let mut told = Vec::new();
+        while let Ok(event) = important.try_recv() {
+            let WsEvent::DeviceLost {
+                channel, message, ..
+            } = event
+            else {
+                panic!("{event:?}");
+            };
+            told.push((channel, message));
+        }
+        assert_eq!(
+            told,
+            [
+                ("mic".to_string(), "unplugged.".to_string()),
+                ("loopback".to_string(), nothing_left.to_string())
+            ]
+        );
     }
 
     // ---------- settling a stopping session ----------
@@ -3432,6 +3875,22 @@ mod tests {
         assert!(chunks.iter().all(|c| c.kind == ChunkKind::Final));
     }
 
+    #[test]
+    fn a_dictation_says_why_words_may_be_missing() {
+        let shed = |finals| {
+            Ok(SttDrops {
+                chunks: finals,
+                finals,
+            })
+        };
+        assert_eq!(missing_words(&shed(0), false, false), None);
+        let why = |drive, errored, mic_lost| missing_words(&drive, errored, mic_lost).unwrap();
+        assert!(why(shed(0), false, true).contains("microphone was lost"));
+        assert!(why(shed(0), true, true).contains("hit an error"));
+        // Lost to a refused upload as much as to a slow machine.
+        assert!(why(shed(1), true, false).contains("fell behind or failed"));
+    }
+
     #[tokio::test]
     async fn interims_keep_reaching_a_session_that_answers_no_finals() {
         let (session, fed) = silent_session();
@@ -3572,14 +4031,14 @@ mod tests {
             let cache = cache.clone();
             async move {
                 let never = std::future::pending();
-                cache
-                    .get_or_build("whisper-local|base.en".into(), never)
-                    .await
+                let model = "whisper-local|base.en";
+                cache.get_or_build(model.into(), model.into(), never).await
             }
         });
         tokio::task::yield_now().await; // the download is under way
 
-        let other = cache.get_or_build("deepgram|base.en".into(), async { quiet() });
+        let model = "deepgram|base.en";
+        let other = cache.get_or_build(model.into(), model.into(), async { quiet() });
         let other = tokio::time::timeout(Duration::from_secs(1), other).await;
         assert!(other.is_ok(), "waited behind another provider's download");
         abandoned.abort();
@@ -3595,9 +4054,8 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 quiet()
             };
-            cache
-                .get_or_build("whisper-local|base.en".into(), build)
-                .await
+            let model = "whisper-local|base.en";
+            cache.get_or_build(model.into(), model.into(), build).await
         };
         let (first, second) = tokio::join!(
             start(cache.clone(), builds.clone()),
@@ -3609,6 +4067,27 @@ mod tests {
             1,
             "the model was loaded twice"
         );
+    }
+
+    /// Both settings of the graphics card read one file, and a first run
+    /// downloads it.
+    #[tokio::test]
+    async fn one_model_is_never_fetched_twice_at_once_whatever_it_will_run_on() {
+        let cache = ProviderCache::default();
+        let building = AtomicUsize::new(0);
+        let start = |gpu: bool| {
+            let build = async {
+                let others = building.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(others, 0, "two builds of one model at once");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                building.fetch_sub(1, Ordering::SeqCst);
+                quiet()
+            };
+            let model = "whisper-local|base.en";
+            cache.get_or_build(model.into(), format!("{model}|gpu={gpu}"), build)
+        };
+        let (on, off) = tokio::join!(start(true), start(false));
+        assert!(!Arc::ptr_eq(&on.unwrap(), &off.unwrap()));
     }
 
     fn quiet_engine(name: &str) -> Arc<Engine> {
@@ -3663,6 +4142,9 @@ mod tests {
                 Err(e) => panic!("clients never heard it stopped: {e}"),
             }
         }
+        let row = engine.store().get_session(&id).unwrap().unwrap();
+        assert!(row.ended_at.is_some(), "its row was left open");
+        assert_eq!(row.meta["interrupted"], true);
     }
 
     #[tokio::test]
@@ -3741,6 +4223,7 @@ mod tests {
             "s1".to_string(),
             "fake".to_string(),
             store.clone(),
+            Arc::default(),
             important_tx,
             partial_tx,
             Instant::now(),
@@ -3797,6 +4280,282 @@ mod tests {
     async fn dropped_bleed_is_counted_in_the_session_meta() {
         let run = collect(bleed_events(), "bleed-count", true).await;
         assert_eq!(run.meta()["dropped"]["bleed_finals"], 1);
+    }
+
+    /// An engine with one meeting, "s1", and a second connection to its database.
+    fn meeting_engine(name: &str) -> (Arc<Engine>, rusqlite::Connection) {
+        let engine = quiet_engine(name);
+        engine
+            .store
+            .create_session("s1", "t", 0, "fake", &serde_json::json!({}))
+            .unwrap();
+        let db = rusqlite::Connection::open(engine.data_root.join("auricle.db")).unwrap();
+        (engine, db)
+    }
+
+    /// Makes every insert fail at once, as a full disk does.
+    fn refuse_lines(db: &rusqlite::Connection) {
+        db.execute_batch("ALTER TABLE segments RENAME TO segments_away")
+            .unwrap();
+    }
+
+    fn take_lines(db: &rusqlite::Connection) {
+        db.execute_batch("ALTER TABLE segments_away RENAME TO segments")
+            .unwrap();
+    }
+
+    /// What was saved, in the order it went in.
+    fn saved_lines(db: &rusqlite::Connection) -> Vec<String> {
+        let mut lines = db.prepare("SELECT text FROM segments ORDER BY id").unwrap();
+        let lines = lines.query_map([], |r| r.get(0)).unwrap();
+        lines.map(|l| l.unwrap()).collect()
+    }
+
+    /// `collect_events` running on `engine`: where its events go in, what it
+    /// broadcasts, and its end.
+    #[allow(clippy::type_complexity)]
+    fn collecting(
+        engine: &Engine,
+    ) -> (
+        mpsc::UnboundedSender<(ChannelId, SttEvent)>,
+        broadcast::Receiver<WsEvent>,
+        tokio::task::JoinHandle<LineSaver>,
+    ) {
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let (important_tx, important) = broadcast::channel(IMPORTANT_CAPACITY);
+        let collector = tokio::spawn(collect_events(
+            ev_rx,
+            "s1".to_string(),
+            "fake".to_string(),
+            engine.store.clone(),
+            engine.unsaved.clone(),
+            important_tx,
+            broadcast::channel(PARTIAL_CAPACITY).0,
+            Instant::now(),
+            false,
+            true,
+        ));
+        (ev_tx, important, collector)
+    }
+
+    /// Say `text`, and return the unsaved counts sent by the time it went out.
+    async fn say(
+        ev_tx: &mpsc::UnboundedSender<(ChannelId, SttEvent)>,
+        important: &mut broadcast::Receiver<WsEvent>,
+        at_ms: u64,
+        text: &str,
+    ) -> Vec<usize> {
+        let line = Segment {
+            t_start_ms: at_ms,
+            t_end_ms: at_ms + 1_000,
+            ..segment(ChannelId::Loopback, text)
+        };
+        ev_tx
+            .send((ChannelId::Loopback, SttEvent::Final(line)))
+            .unwrap();
+        let mut counts = Vec::new();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(10), important.recv());
+            match event.await.unwrap().unwrap() {
+                WsEvent::SaveFailed { session, unsaved } => {
+                    assert_eq!(session, "s1");
+                    counts.push(unsaved);
+                }
+                WsEvent::Final { text: said, .. } => {
+                    assert_eq!(said, text);
+                    return counts;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn lines_the_database_refuses_are_saved_in_order_once_it_takes_them() {
+        let (engine, db) = meeting_engine("lines-late");
+        let (ev_tx, mut important, collector) = collecting(&engine);
+
+        let none: [usize; 0] = [];
+        assert_eq!(say(&ev_tx, &mut important, 0, "good morning").await, none);
+        refuse_lines(&db);
+        assert_eq!(say(&ev_tx, &mut important, 2_000, "first item").await, [1]);
+        assert_eq!(say(&ev_tx, &mut important, 4_000, "second one").await, [2]);
+        take_lines(&db);
+        // Past the break a refusal earns.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(say(&ev_tx, &mut important, 6_000, "that is all").await, [0]);
+        let all = ["good morning", "first item", "second one", "that is all"];
+        assert_eq!(saved_lines(&db), all);
+
+        drop(ev_tx);
+        assert!(collector.await.unwrap().unsaved.is_empty());
+        assert_eq!(saved_lines(&db), all, "saved twice");
+    }
+
+    #[tokio::test]
+    async fn lines_still_unsaved_at_the_stop_are_tried_once_more() {
+        let (engine, db) = meeting_engine("lines-at-stop");
+        let (ev_tx, mut important, collector) = collecting(&engine);
+        refuse_lines(&db);
+        assert_eq!(say(&ev_tx, &mut important, 0, "first item").await, [1]);
+        take_lines(&db);
+        drop(ev_tx);
+
+        assert!(collector.await.unwrap().unsaved.is_empty());
+        assert_eq!(saved_lines(&db), ["first item"]);
+        assert!(matches!(
+            important.try_recv(),
+            Ok(WsEvent::SaveFailed { unsaved: 0, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_locked_database_holds_up_no_other_task() {
+        let (engine, db) = meeting_engine("lines-locked");
+        let (ev_tx, mut important, collector) = collecting(&engine);
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let line = SttEvent::Final(segment(ChannelId::Loopback, "first item"));
+        ev_tx.send((ChannelId::Loopback, line)).unwrap();
+        drop(ev_tx);
+
+        // This test has one thread, so waiting on it would show here.
+        let asked = Instant::now();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(asked.elapsed() < Duration::from_secs(2));
+        assert!(important.try_recv().is_err(), "it can't be saved yet");
+
+        db.execute_batch("COMMIT").unwrap();
+        collector.await.unwrap();
+        assert_eq!(saved_lines(&db), ["first item"]);
+    }
+
+    /// A stopped meeting's saver with one line left, and what it broadcasts.
+    async fn stopped_with_a_line_left(
+        engine: &Engine,
+        db: &rusqlite::Connection,
+    ) -> (LineSaver, broadcast::Receiver<WsEvent>) {
+        let (ev_tx, mut important, collector) = collecting(engine);
+        refuse_lines(db);
+        assert_eq!(say(&ev_tx, &mut important, 0, "first item").await, [1]);
+        drop(ev_tx);
+        let left = collector.await.unwrap();
+        assert_eq!(left.unsaved.len(), 1);
+        (left, important)
+    }
+
+    const SOON: Duration = Duration::from_millis(20);
+
+    #[tokio::test]
+    async fn a_line_is_saved_after_the_stop_once_the_database_takes_it() {
+        let (engine, db) = meeting_engine("lines-after-stop");
+        let (left, mut important) = stopped_with_a_line_left(&engine, &db).await;
+        assert_eq!(engine.unsaved(), HashMap::from([("s1".to_string(), 1)]));
+        let late = tokio::spawn(left.save_late(SOON));
+        tokio::time::sleep(SOON * 5).await;
+        assert!(!late.is_finished(), "it gave up");
+
+        take_lines(&db);
+        let late = tokio::time::timeout(Duration::from_secs(10), late);
+        late.await.expect("the line was never saved").unwrap();
+        assert_eq!(saved_lines(&db), ["first item"]);
+        assert!(engine.unsaved().is_empty());
+        assert!(matches!(
+            important.try_recv(),
+            Ok(WsEvent::SaveFailed { unsaved: 0, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_late_line_is_dropped_with_the_meeting_it_belonged_to() {
+        let (engine, db) = meeting_engine("lines-deleted");
+        let (left, mut important) = stopped_with_a_line_left(&engine, &db).await;
+        take_lines(&db);
+        // The delete waits for another program to let go of the database, and
+        // the next try at the line comes while it does.
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let deleting = {
+            let engine = engine.clone();
+            tokio::task::spawn_blocking(move || engine.delete_session("s1"))
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let late = tokio::spawn(left.save_late(SOON));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        db.execute_batch("COMMIT").unwrap();
+
+        assert!(deleting.await.unwrap().unwrap());
+        let late = tokio::time::timeout(Duration::from_secs(10), late);
+        late.await.expect("it kept trying").unwrap();
+        assert!(saved_lines(&db).is_empty(), "a deleted meeting's line");
+        assert!(engine.unsaved().is_empty());
+        assert!(important.try_recv().is_err(), "there is no one to tell");
+    }
+
+    #[tokio::test]
+    async fn a_meeting_deleted_while_its_late_lines_go_in_keeps_none() {
+        let (engine, db) = meeting_engine("lines-deleted-midway");
+        let (mut left, _important) = stopped_with_a_line_left(&engine, &db).await;
+        let line = left.unsaved[0].clone();
+        left.unsaved.resize(300, line);
+        take_lines(&db);
+        let late = tokio::spawn(left.save_late(SOON));
+        while saved_lines(&db).is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        assert!(engine.delete_session("s1").unwrap());
+        let late = tokio::time::timeout(Duration::from_secs(20), late);
+        late.await.expect("it kept trying").unwrap();
+        assert_eq!(saved_lines(&db).len(), 0, "a deleted meeting's lines");
+    }
+
+    #[tokio::test]
+    async fn a_failed_delete_leaves_the_lines_waiting() {
+        let (engine, db) = meeting_engine("lines-kept");
+        let (left, _important) = stopped_with_a_line_left(&engine, &db).await;
+        // Without its table, the lines can't be deleted either.
+        assert!(engine.delete_session("s1").is_err());
+        assert_eq!(engine.unsaved().len(), 1);
+
+        take_lines(&db);
+        let late = tokio::time::timeout(Duration::from_secs(10), left.save_late(SOON));
+        late.await.expect("the line was never saved");
+        assert_eq!(saved_lines(&db), ["first item"]);
+    }
+
+    /// Audio and saved lines both stop where the disk filled up, so only the
+    /// lines still in memory tell that the audio is not all of the meeting.
+    #[tokio::test]
+    async fn a_meeting_is_not_transcribed_again_while_lines_of_it_wait() {
+        let (engine, db) = meeting_engine("lines-and-run");
+        let track = engine.data_root.join("sessions/s1/loopback_16k.wav");
+        std::fs::create_dir_all(track.parent().unwrap()).unwrap();
+        let mut wav = hound::WavWriter::create(&track, WAV_SPEC).unwrap();
+        for _ in 0..TARGET_RATE_HZ {
+            wav.write_sample(0i16).unwrap();
+        }
+        wav.finalize().unwrap();
+        let audio = serde_json::json!({ "loopback": track });
+        engine
+            .store
+            .set_session_meta("s1", "audio", &audio)
+            .unwrap();
+
+        let (ev_tx, mut important, collector) = collecting(&engine);
+        say(&ev_tx, &mut important, 0, "good morning").await;
+        refuse_lines(&db);
+        let counts = say(&ev_tx, &mut important, 3_600_000, "the decision").await;
+        assert_eq!(counts, [1]);
+        drop(ev_tx);
+        let left = collector.await.unwrap();
+        take_lines(&db);
+
+        let run = || engine.start_retranscription("s1", RetranscribeParams::default());
+        assert!(matches!(run().await, Err(RetranscribeError::Unsaved)));
+        left.save_late(SOON).await;
+        // Now that it is on record, the audio is seen to end before it.
+        let refused = run().await;
+        assert!(matches!(refused, Err(RetranscribeError::AudioIncomplete)));
+        assert_eq!(saved_lines(&db), ["good morning", "the decision"]);
     }
 
     #[tokio::test]
@@ -3856,7 +4615,8 @@ mod tests {
             .unwrap();
 
         let capture = HashMap::from([(ChannelId::Mic, 250)]);
-        engine.record_losses("s1", &capture, &HashMap::new());
+        let losses = dropped_record(&capture, &HashMap::new());
+        record_end(&store, "s1", 60, losses.as_ref()).unwrap();
 
         let meta = store.get_session("s1").unwrap().unwrap().meta;
         assert_eq!(meta["dropped"]["bleed_finals"], 1);

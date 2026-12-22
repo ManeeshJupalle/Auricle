@@ -107,6 +107,13 @@ pub enum WsEvent {
         channel: String,
         message: String,
     },
+    /// How many of a meeting's transcript lines the database would not take, on
+    /// a full disk say. They are kept in memory and tried again, also after the
+    /// stop. Sent whenever the count changes; 0 means all of them are saved.
+    SaveFailed {
+        session: String,
+        unsaved: usize,
+    },
     /// A meeting's transcription stopped by itself, say on a refused key.
     /// Sent once per channel that stops; `channels` lists every channel
     /// stopped so far. With `audio_kept` the recording carries on as audio
@@ -321,6 +328,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(v["type"], "device_lost");
+
+        let v: serde_json::Value = serde_json::from_str(
+            &WsEvent::SaveFailed {
+                session: "s1".into(),
+                unsaved: 4,
+            }
+            .to_json(),
+        )
+        .unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"type": "save_failed", "session": "s1", "unsaved": 4})
+        );
 
         let v: serde_json::Value = serde_json::from_str(
             &WsEvent::Lag {

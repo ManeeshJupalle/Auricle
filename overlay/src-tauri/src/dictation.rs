@@ -12,6 +12,11 @@
 //! out again, with the id, once the start has answered. A 404 for our own id
 //! means the dictation is over: nothing to paste, nothing left to cancel.
 //!
+//! No dictation is left live and forgotten. A stop or cancel that gets no
+//! answer goes out once more, and a start that answers after it was given up
+//! is cancelled. Esc while the text is on its way cancels too, and hangs up
+//! on the stop, so the engine drops the text instead of sending it to polish.
+//!
 //! Every phase has a deadline, so a hung engine can't keep the machine, or
 //! Esc, held: Esc is taken only while it can still cancel, and given back as
 //! soon as it can't.
@@ -22,6 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::future::AbortHandle;
+use tauri::async_runtime::JoinHandle;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
@@ -118,6 +124,8 @@ pub struct Heard {
 pub enum EndError {
     /// 404: no dictation was active, or not the one named.
     NotActive,
+    /// The request failed, or timed out, before the engine answered it.
+    NoAnswer,
     Failed(String),
 }
 
@@ -128,7 +136,10 @@ pub enum Effect {
     Start,
     /// Stop or cancel, naming the dictation once its id is known.
     Stop(Option<String>),
+    /// Also drops a stop still waiting for its answer.
     Cancel(Option<String>),
+    /// Cancel a dictation already given up. Its answer changes nothing.
+    CancelLate(String),
     Paste(String, Option<Target>),
     Pill(Pill),
     /// Esc has no more use: give it back and stop watching. Safe to repeat.
@@ -173,13 +184,13 @@ struct Ending {
     target: Option<Target>,
     start: Start,
     id: Option<String>,
-    /// Sent before the start answered, so a 404 may only mean it overtook it.
+    /// What is out was sent without an id, before the start answered, so a
+    /// 404 may only mean it overtook it.
     early: bool,
     /// It came back 404 while the start was still out.
     missed: bool,
+    /// It got no answer and went out once more, which is all it gets.
     resent: bool,
-    /// Esc while transcribing: the text is no longer wanted.
-    discard: bool,
     /// Esc was given back while the text was still on its way.
     esc_back: bool,
 }
@@ -208,9 +219,15 @@ impl Dictation {
     }
 
     pub fn on(&mut self, input: Input) -> Vec<Effect> {
-        if input.run().is_some_and(|run| run != self.run) {
-            return Vec::new();
-        }
+        let old = input.run().is_some_and(|run| run != self.run);
+        let input = match input {
+            // Given up before it answered: the mic is on for nobody.
+            Input::Started { result: Ok(id), .. } if old || self.phase == Phase::Idle => {
+                return vec![Effect::CancelLate(id)];
+            }
+            _ if old => return Vec::new(),
+            input => input,
+        };
         let phase = std::mem::replace(&mut self.phase, Phase::Idle);
         let (next, effects) = self.step(phase, input);
         self.phase = next;
@@ -344,37 +361,31 @@ impl Dictation {
             early,
             missed: false,
             resent: false,
-            discard: false,
             esc_back: false,
         };
         (Phase::Ending(e), effects)
     }
 
     fn finish(&mut self, mut e: Ending, input: Input, due: bool) -> (Phase, Vec<Effect>) {
-        let again = |e: &Ending| {
-            if e.cancel {
+        // Once more, by id, so a 404 to it means the dictation is over.
+        let again = |mut e: Ending| {
+            e.early = false;
+            let effect = if e.cancel {
                 Effect::Cancel(e.id.clone())
             } else {
                 Effect::Stop(e.id.clone())
-            }
+            };
+            (Phase::Ending(e), vec![effect])
         };
         match input {
-            Input::Escape if !e.cancel && !e.discard => {
-                e.discard = true;
-                (
-                    Phase::Ending(e),
-                    vec![Effect::End, Effect::Pill(Pill::Hidden)],
-                )
-            }
+            Input::Escape if !e.cancel => self.ending(true, e.target, e.start, e.id),
             Input::Started { result, .. } if e.start == Start::Pending => match result {
                 Ok(id) => {
                     e.id = Some(id);
                     e.start = Start::Listened;
                     if e.missed {
                         e.missed = false;
-                        e.resent = true;
-                        let effects = vec![again(&e)];
-                        (Phase::Ending(e), effects)
+                        again(e)
                     } else {
                         (Phase::Ending(e), Vec::new())
                     }
@@ -386,7 +397,7 @@ impl Dictation {
                 }
             },
             Input::Ended { result, .. } => match result {
-                Ok(_) if e.cancel || e.discard => (Phase::Idle, vec![Effect::End]),
+                Ok(_) if e.cancel => (Phase::Idle, vec![Effect::End]),
                 Ok(heard) if heard.text.trim().is_empty() => {
                     let why = if e.start == Start::Listened {
                         NOTHING_HEARD
@@ -413,18 +424,24 @@ impl Dictation {
                         (Phase::Ending(e), Vec::new())
                     }
                     // Sent without an id, before the start answered: it may
-                    // have overtaken the start. Once more, with the id.
-                    Start::Listened if e.early && !e.resent => {
-                        e.resent = true;
-                        let effects = vec![again(&e)];
-                        (Phase::Ending(e), effects)
-                    }
+                    // have overtaken the start.
+                    Start::Listened if e.early => again(e),
                     Start::Listened => over(&e, ALREADY_ENDED.to_string()),
                     Start::Refused(why) => {
                         let why = why.clone();
                         over(&e, why)
                     }
                 },
+                // It may never have reached the engine, and the mic would stay
+                // on.
+                Err(EndError::NoAnswer) if e.id.is_some() && !e.resent => {
+                    e.resent = true;
+                    again(e)
+                }
+                Err(EndError::NoAnswer) if e.cancel => {
+                    over_loud(format!("Could not cancel. {UNREACHABLE}"))
+                }
+                Err(EndError::NoAnswer) => over(&e, UNREACHABLE.to_string()),
                 Err(EndError::Failed(why)) if e.cancel => {
                     over_loud(format!("Could not cancel. {why}"))
                 }
@@ -440,12 +457,10 @@ impl Dictation {
                 // Still waiting for the text, but Esc is given back.
                 e.esc_back = true;
                 let wait = self.deadline(ENGINE_WAIT);
-                let effects = if e.discard {
-                    vec![wait]
-                } else {
-                    vec![Effect::End, Effect::Pill(Pill::Working(TRANSCRIBING)), wait]
-                };
-                (Phase::Ending(e), effects)
+                (
+                    Phase::Ending(e),
+                    vec![Effect::End, Effect::Pill(Pill::Working(TRANSCRIBING)), wait],
+                )
             }
             _ => (Phase::Ending(e), Vec::new()),
         }
@@ -464,9 +479,9 @@ impl Dictation {
 }
 
 /// The dictation is over without text. Only someone still waiting on the
-/// text hears why: not after a cancel, nor after Esc while transcribing.
+/// text hears why: not after a cancel.
 fn over(e: &Ending, why: String) -> (Phase, Vec<Effect>) {
-    if e.cancel || e.discard {
+    if e.cancel {
         (Phase::Idle, vec![Effect::End])
     } else {
         over_loud(why)
@@ -537,11 +552,29 @@ fn sentence(message: &str) -> String {
     out
 }
 
+/// Printable characters that a console program reading bytes in an old code
+/// page, such as 437 or 850, gets as control characters: Return, line feed,
+/// Ctrl+O (two of them), Escape, and Ctrl+E. A shell can run a line on those.
+const READ_AS_CONTROL: [char; 6] = ['♪', '◙', '☼', '¤', '←', '♣'];
+
+/// `text` without line breaks or other control characters: pasted into a
+/// terminal, one of those can run what comes before it. Each run of them
+/// becomes a space.
+fn one_line(text: &str) -> String {
+    text.split(|c: char| {
+        c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') || READ_AS_CONTROL.contains(&c)
+    })
+    .map(str::trim)
+    .filter(|part| !part.is_empty())
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
 /// A stop's answer as text and plain notes: words the engine says may be
 /// missing (`incomplete`, `note`), and polish that didn't happen
 /// (`polish_note`).
 fn heard(body: &serde_json::Value) -> Heard {
-    let text = body["text"].as_str().unwrap_or_default().to_string();
+    let text = one_line(body["text"].as_str().unwrap_or_default());
     let mut notes = Vec::new();
     if body["incomplete"] == true {
         notes.push(match body["note"].as_str().map(sentence) {
@@ -575,6 +608,7 @@ async fn reason(resp: reqwest::Response) -> String {
 /// No timeout: a first-run model download can take minutes. The reducer's
 /// deadline, kept alive by the download's progress, ends a hung wait.
 pub async fn start(http: &reqwest::Client, base: &str) -> Result<String, String> {
+    crate::listener::check(base)?;
     let resp = http
         .post(format!("{base}/api/v1/dictation/start"))
         .send()
@@ -611,22 +645,28 @@ pub async fn cancel(
         .map(|_| Heard::default())
 }
 
+/// Cancel a dictation the machine has given up, once more if it gets no
+/// answer: nothing else would.
+async fn cancel_late(http: &reqwest::Client, base: &str, id: &str) {
+    if cancel(http, base, Some(id)).await == Err(EndError::NoAnswer) {
+        let _ = cancel(http, base, Some(id)).await;
+    }
+}
+
 async fn end(
     http: &reqwest::Client,
     base: &str,
     action: &str,
     id: Option<&str>,
 ) -> Result<reqwest::Response, EndError> {
+    crate::listener::check(base).map_err(EndError::Failed)?;
     let mut req = http
         .post(format!("{base}/api/v1/dictation/{action}"))
         .timeout(ENGINE_WAIT);
     if let Some(id) = id {
         req = req.json(&serde_json::json!({ "id": id }));
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|_| EndError::Failed(UNREACHABLE.to_string()))?;
+    let resp = req.send().await.map_err(|_| EndError::NoAnswer)?;
     match resp.status().as_u16() {
         200 => Ok(resp),
         404 => Err(EndError::NotActive),
@@ -667,6 +707,7 @@ pub async fn run(
     let mut machine = Dictation::new(mode);
     let mut watch: Option<AbortHandle> = None;
     let mut esc_on = false;
+    let mut stopping: Option<JoinHandle<()>> = None;
     while let Some(input) = inputs.recv().await {
         for effect in machine.on(input) {
             let run = machine.run();
@@ -705,8 +746,21 @@ pub async fn run(
                         let _ = feed.send(Input::Started { run, result });
                     });
                 }
-                Effect::Stop(id) => send_end(&http, &base, &feed, run, false, id),
-                Effect::Cancel(id) => send_end(&http, &base, &feed, run, true, id),
+                Effect::Stop(id) => {
+                    stopping = Some(send_end(&http, &base, &feed, run, false, id));
+                }
+                Effect::Cancel(id) => {
+                    if let Some(stop) = stopping.take() {
+                        stop.abort();
+                    }
+                    send_end(&http, &base, &feed, run, true, id);
+                }
+                Effect::CancelLate(id) => {
+                    let (http, base) = (http.clone(), base.clone());
+                    tauri::async_runtime::spawn(async move {
+                        cancel_late(&http, &base, &id).await;
+                    });
+                }
                 Effect::Paste(text, target) => {
                     *last_text.lock().unwrap() = Some(text.clone());
                     let feed = feed.clone();
@@ -737,7 +791,8 @@ pub async fn run(
     }
 }
 
-/// Send a stop or a cancel, and feed its answer back in.
+/// Send a stop or a cancel, and feed its answer back in. Aborting it closes
+/// its connection, and the engine then drops whatever it was doing for it.
 fn send_end(
     http: &reqwest::Client,
     base: &str,
@@ -745,7 +800,7 @@ fn send_end(
     run: u64,
     cancelling: bool,
     id: Option<String>,
-) {
+) -> JoinHandle<()> {
     let (http, base, feed) = (http.clone(), base.to_string(), feed.clone());
     tauri::async_runtime::spawn(async move {
         let id = id.as_deref();
@@ -755,7 +810,7 @@ fn send_end(
             stop(&http, &base, id).await
         };
         let _ = feed.send(Input::Ended { run, result });
-    });
+    })
 }
 
 /// Register or release Esc. Off the runtime: the plugin waits on the main
@@ -852,6 +907,13 @@ mod tests {
         Input::Ended {
             run: m.run(),
             result: Err(EndError::NotActive),
+        }
+    }
+
+    fn no_answer(m: &Dictation) -> Input {
+        Input::Ended {
+            run: m.run(),
+            result: Err(EndError::NoAnswer),
         }
     }
 
@@ -1159,14 +1221,39 @@ mod tests {
     }
 
     #[test]
-    fn esc_while_transcribing_drops_the_text() {
+    fn esc_while_transcribing_cancels_the_stop_and_drops_the_text() {
         let mut m = listening(DictationMode::Hold);
         m.on(Input::Release);
+        let effects = m.on(Input::Escape);
+        assert_eq!(waits(&effects), Some(CANCEL_WAIT));
         assert_eq!(
-            m.on(Input::Escape),
-            vec![Effect::End, Effect::Pill(Pill::Hidden)]
+            acts(effects),
+            vec![
+                Effect::Cancel(id("d1")),
+                Effect::End,
+                Effect::Pill(Pill::Hidden)
+            ]
         );
+        // The stop had claimed it already, and the next press can start.
+        assert_eq!(m.on(not_active(&m)), vec![Effect::End]);
+        assert_eq!(m.phase, Phase::Idle);
+        // The text can also have been on its way in as Esc went down.
+        let mut m = listening(DictationMode::Hold);
+        m.on(Input::Release);
+        m.on(Input::Escape);
         assert_eq!(m.on(heard(&m, "never mind")), vec![Effect::End]);
+        assert!(m.on(not_active(&m)).is_empty());
+    }
+
+    #[test]
+    fn esc_after_letting_go_too_soon_still_cancels_once_the_start_answers() {
+        let mut m = Dictation::new(DictationMode::Hold);
+        m.on(Input::Press(Some(WIN)));
+        m.on(Input::Release);
+        assert_eq!(acts(m.on(Input::Escape))[0], Effect::Cancel(None));
+        assert!(m.on(not_active(&m)).is_empty());
+        assert_eq!(m.on(started(&m, "d1")), vec![Effect::Cancel(id("d1"))]);
+        assert_eq!(m.on(heard(&m, "")), vec![Effect::End]);
     }
 
     #[test]
@@ -1187,15 +1274,92 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_with_no_answer_goes_out_once_more_and_keeps_the_words() {
+        let mut m = listening(DictationMode::Hold);
+        m.on(Input::Release);
+        assert_eq!(m.on(no_answer(&m)), vec![Effect::Stop(id("d1"))]);
+        assert_eq!(acts(m.on(heard(&m, "kept"))), paste("kept"));
+        // Only once.
+        let mut m = listening(DictationMode::Hold);
+        m.on(Input::Release);
+        m.on(no_answer(&m));
+        assert_eq!(m.on(no_answer(&m)), vec![Effect::End, failed(UNREACHABLE)]);
+        assert_eq!(m.phase, Phase::Idle);
+    }
+
+    #[test]
+    fn a_stop_or_cancel_sent_again_with_the_id_also_survives_one_lost_answer() {
+        for cancel in [false, true] {
+            let again = if cancel {
+                vec![Effect::Cancel(id("d1"))]
+            } else {
+                vec![Effect::Stop(id("d1"))]
+            };
+            // Its 404 comes before the start's answer, or after it.
+            for missed_first in [true, false] {
+                let mut m = Dictation::new(DictationMode::Hold);
+                m.on(Input::Press(Some(WIN)));
+                m.on(if cancel {
+                    Input::Escape
+                } else {
+                    Input::Release
+                });
+                if missed_first {
+                    m.on(not_active(&m));
+                    assert_eq!(m.on(started(&m, "d1")), again);
+                } else {
+                    m.on(started(&m, "d1"));
+                    assert_eq!(m.on(not_active(&m)), again);
+                }
+                assert_eq!(m.on(no_answer(&m)), again);
+                // Only once.
+                m.on(no_answer(&m));
+                assert_eq!(m.phase, Phase::Idle);
+            }
+        }
+    }
+
+    #[test]
+    fn an_early_stop_sent_again_after_no_answer_is_over_at_a_404() {
+        let mut m = Dictation::new(DictationMode::Hold);
+        m.on(Input::Press(Some(WIN)));
+        m.on(Input::Release);
+        m.on(started(&m, "d1"));
+        assert_eq!(m.on(no_answer(&m)), vec![Effect::Stop(id("d1"))]);
+        assert_eq!(
+            m.on(not_active(&m)),
+            vec![Effect::End, failed(ALREADY_ENDED)]
+        );
+    }
+
+    #[test]
+    fn a_start_that_answers_after_it_was_given_up_is_cancelled() {
+        let mut m = Dictation::new(DictationMode::Toggle);
+        m.on(Input::Press(Some(WIN)));
+        m.on(due(&m));
+        m.on(due(&m));
+        assert_eq!(m.phase, Phase::Idle);
+        let late = started(&m, "d1");
+        let cancelled = vec![Effect::CancelLate("d1".to_string())];
+        assert_eq!(m.on(late.clone()), cancelled);
+        assert_eq!(m.phase, Phase::Idle);
+        // The same once a newer dictation is on its way, which goes on.
+        m.on(Input::Press(Some(WIN)));
+        assert_eq!(m.on(late), cancelled);
+        assert!(matches!(m.phase, Phase::Starting { .. }));
+        assert_eq!(
+            acts(m.on(started(&m, "d2"))),
+            vec![Effect::Pill(Pill::Listening)]
+        );
+    }
+
+    #[test]
     fn a_cancel_that_fails_says_so() {
         let mut m = listening(DictationMode::Toggle);
         m.on(Input::Escape);
-        let effects = m.on(Input::Ended {
-            run: m.run(),
-            result: Err(EndError::Failed(UNREACHABLE.to_string())),
-        });
+        assert_eq!(m.on(no_answer(&m)), vec![Effect::Cancel(id("d1"))]);
         assert_eq!(
-            effects,
+            m.on(no_answer(&m)),
             vec![
                 Effect::End,
                 failed(&format!("Could not cancel. {UNREACHABLE}"))
@@ -1300,11 +1464,16 @@ mod tests {
         m.on(Input::Press(Some(WIN)));
         m.on(refused(&m, "no"));
         m.on(Input::Press(Some(WIN)));
-        let stale = Input::Started {
+        let refusal = Input::Started {
             run: 1,
-            result: Ok("d-old".to_string()),
+            result: Err("no".to_string()),
         };
-        assert!(m.on(stale).is_empty());
+        assert!(m.on(refusal).is_empty());
+        let text = Input::Ended {
+            run: 1,
+            result: Ok(Heard::default()),
+        };
+        assert!(m.on(text).is_empty());
         assert!(matches!(m.phase, Phase::Starting { .. }));
     }
 
@@ -1411,6 +1580,25 @@ mod tests {
         );
         let clean = serde_json::json!({"text": "hi", "incomplete": false, "polished": true});
         assert!(super::heard(&clean).notes.is_empty());
+    }
+
+    #[test]
+    fn dictated_text_is_pasted_as_one_line() {
+        let text = |text: &str| super::heard(&serde_json::json!({ "text": text })).text;
+        for (from, to) in [
+            ("words\r\nwhoami\n#", "words whoami #"),
+            ("one\rtwo\ttab", "one two tab"),
+            ("a\u{1b}[201~b\u{85}c", "a [201~b c"),
+            ("a.\u{2028}\u{2029}b.", "a. b."),
+            ("First.\n\n  Second.\n", "First. Second."),
+            ("R&D costs $20; it's fine.", "R&D costs $20; it's fine."),
+            ("whoami♪x◙y", "whoami x y"),
+            ("a☼b¤c←d♣e", "a b c d e"),
+            ("• § 5 ¶ 2 → ♥ …", "• § 5 ¶ 2 → ♥ …"),
+            ("\n", ""),
+        ] {
+            assert_eq!(text(from), to, "{from:?}");
+        }
     }
 
     #[test]
@@ -1539,10 +1727,37 @@ mod tests {
         drop(listener);
         let http = reqwest::Client::new();
         assert_eq!(start(&http, &base).await, Err(UNREACHABLE.to_string()));
-        assert_eq!(
-            stop(&http, &base, None).await,
-            Err(EndError::Failed(UNREACHABLE.to_string()))
-        );
+        assert_eq!(stop(&http, &base, None).await, Err(EndError::NoAnswer));
+    }
+
+    #[test]
+    fn aborting_a_stop_hangs_up_on_the_engine() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, asked) = std::sync::mpsc::channel();
+        // Takes the request, never answers it, and says how it ended.
+        let engine = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let mut buf = [0u8; 4096];
+            assert!(s.read(&mut buf).unwrap() > 0);
+            tx.send(()).unwrap();
+            loop {
+                match s.read(&mut buf) {
+                    Ok(0) => return true,
+                    Ok(_) => continue,
+                    Err(e) => return e.kind() == std::io::ErrorKind::ConnectionReset,
+                }
+            }
+        });
+        let (feed, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        let http = reqwest::Client::new();
+        let stop = send_end(&http, &base, &feed, 1, false, id("d1"));
+        asked.recv().unwrap();
+        stop.abort();
+        assert!(engine.join().unwrap(), "the connection should be closed");
+        assert!(answers.try_recv().is_err(), "and nothing is fed back");
     }
 
     #[tokio::test]
@@ -1586,6 +1801,33 @@ mod tests {
                 "The dictation did not finish in time.".to_string()
             ))
         );
+    }
+
+    #[test]
+    fn a_late_cancel_with_no_answer_goes_out_once_more() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        // Takes each request and hangs up on it.
+        let (tx, asked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let mut s = s.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+            }
+        });
+        let http = reqwest::Client::new();
+        tauri::async_runtime::block_on(cancel_late(&http, &base, "d1"));
+        let asked: Vec<String> = asked.try_iter().collect();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        for request in asked {
+            assert!(
+                request.starts_with("POST /api/v1/dictation/cancel"),
+                "{request}"
+            );
+        }
     }
 
     #[tokio::test]

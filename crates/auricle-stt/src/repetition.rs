@@ -37,13 +37,13 @@ fn collapse_words(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < pieces.len() {
-        let found = loop_at(&keys[i..], MAX_UNIT_WORDS, |unit, copies| {
+        let found = loop_at(&keys[i..], MAX_UNIT_WORDS, |unit| {
             let needed = if unit.len() == 1 {
                 WORD_LOOP_COPIES
             } else {
                 PHRASE_LOOP_COPIES
             };
-            copies >= needed && !unit[0].is_empty()
+            (!unit[0].is_empty()).then_some(needed)
         });
         let (keep, skip) = found.unwrap_or((1, 1));
         out.extend(pieces[i..i + keep].iter().copied());
@@ -62,7 +62,7 @@ fn collapse_unspaced(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < chars.len() {
-        let found = loop_at(&chars[i..], MAX_UNIT_CHARS, |unit, copies| {
+        let found = loop_at(&chars[i..], MAX_UNIT_CHARS, |unit| {
             // Two characters are about one word.
             let needed = if unit.len() <= 2 {
                 WORD_LOOP_COPIES
@@ -70,9 +70,8 @@ fn collapse_unspaced(text: &str) -> String {
                 PHRASE_LOOP_COPIES
             };
             // One character over and over is emphasis or laughter ("哈哈哈").
-            copies >= needed
-                && unit.iter().any(|c| is_cjk(*c))
-                && unit.iter().any(|c| *c != unit[0])
+            let can_loop = unit.iter().any(|c| is_cjk(*c)) && unit.iter().any(|c| *c != unit[0]);
+            can_loop.then_some(needed)
         });
         let (keep, skip) = found.unwrap_or((1, 1));
         out.extend(&chars[i..i + keep]);
@@ -82,13 +81,18 @@ fn collapse_unspaced(text: &str) -> String {
 }
 
 /// A loop starting at the head of `items`, shortest unit first: the unit's
-/// length, and how far its copies reach.
+/// length, and how far its copies reach. `copies_needed` is None for a unit
+/// that never counts; a long run of one is then not measured again from each
+/// of its items, which takes seconds on a reply full of them.
 fn loop_at<T: PartialEq>(
     items: &[T],
     max_unit: usize,
-    is_loop: impl Fn(&[T], usize) -> bool,
+    copies_needed: impl Fn(&[T]) -> Option<usize>,
 ) -> Option<(usize, usize)> {
     for unit in 1..=max_unit.min(items.len() / 2) {
+        let Some(needed) = copies_needed(&items[..unit]) else {
+            continue;
+        };
         // Every item matches the one a unit back, so a last copy cut short
         // still counts toward the end.
         let end = unit
@@ -98,7 +102,7 @@ fn loop_at<T: PartialEq>(
                 .take_while(|(a, b)| a == b)
                 .count();
         let copies = end / unit;
-        if is_loop(&items[..unit], copies) {
+        if copies >= needed {
             // Cut short at the very end of the text is the decoder running out
             // of tokens. Followed by more words, it's where real speech starts.
             let end = if end == items.len() {
@@ -290,6 +294,17 @@ mod tests {
 
         let raw = times("감사합니다", 8);
         assert_eq!(collapse_repetition(&raw), "감사합니다");
+    }
+
+    /// Runs that never count as a loop, at sizes that took minutes.
+    #[test]
+    fn a_long_run_that_is_no_loop_is_passed_over_in_time() {
+        let started = std::time::Instant::now();
+        for run in ["\n", "- ", "会"] {
+            let raw = format!("a {}b", run.repeat(20_000));
+            assert_eq!(collapse_repetition(&raw), raw);
+        }
+        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
     }
 
     #[test]

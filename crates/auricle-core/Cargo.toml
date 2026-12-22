@@ -10,6 +10,8 @@ readme.workspace = true
 [dependencies]
 serde = { workspace = true }
 toml = { workspace = true }
+# Reads a base_url's host as reqwest does, which uses this crate too.
+url = "2"
 
 # Windows-only: fall back to the user's persistent environment (HKCU) when a
 # key env var isn't in the process environment — `setx` only reaches newly

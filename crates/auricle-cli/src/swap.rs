@@ -131,10 +131,11 @@ impl DriveState {
         })
     }
 
-    /// Apply a pending provider swap, if any. Called at chunk boundaries:
-    /// the old session is finalized (its buffered events drained through
-    /// `forward`), then the new provider's session takes over. On failure
-    /// the swap target is reset and the old provider keeps the channel.
+    /// Apply a pending provider swap, if any. Called at chunk boundaries,
+    /// and when the old session ends before one: the old session is
+    /// finalized (its buffered events drained through `forward`), then the
+    /// new provider's session takes over. On failure the swap target is reset
+    /// and the old provider keeps the channel.
     pub async fn apply_swap_if_requested<F>(
         &mut self,
         swap: &SwapController,

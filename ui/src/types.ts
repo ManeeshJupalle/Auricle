@@ -27,6 +27,7 @@ export type WsEvent =
   | { type: 'dictation_started'; id: string; provider: string }
   | { type: 'dictation_stopped'; id: string }
   | { type: 'device_lost'; session: string; channel: string; message: string }
+  | { type: 'save_failed'; session: string; unsaved: number }
   | ({ type: 'transcription_stopped'; session: string } & TranscriptionStopped)
   | { type: 'retranscribe_started'; session: string; stt_provider: string; total_ms: number }
   | { type: 'retranscribe_progress'; session: string; done_ms: number; total_ms: number }
@@ -54,13 +55,24 @@ export interface TranscriptionStopped {
   audio_kept: boolean;
 }
 
+/** A capture device that went away, kept in the session's meta as `device_lost.{channel}`. */
+export interface DeviceLost {
+  /** Session time it was noticed. */
+  at_ms: number;
+  message: string;
+}
+
 export interface Health {
   status: string;
   version: string;
   state: 'idle' | 'recording' | 'stopping';
   active_session: string | null;
+  /** A dictation has the mic, whoever started it. `state` says idle meanwhile. */
+  dictating: boolean;
   /** The saved meeting being transcribed again, while one is. */
   retranscribing: { session: string; done_ms: number; total_ms: number } | null;
+  /** Lines not saved yet, by session. Left out by an engine that doesn't report them here. */
+  unsaved?: Record<string, number>;
 }
 
 export interface DeviceInfo {
@@ -207,8 +219,8 @@ export interface EgressEntry {
   session_id: string | null;
   /**
    * 'cloud' = Auricle sent it off the machine; 'local' = stayed on-device;
-   * 'agent' = a local MCP client read it, and where that client sent it next
-   * is outside Auricle's view.
+   * 'agent' = an MCP client read it, and where that client sent it next is
+   * outside Auricle's view.
    */
   destination: 'cloud' | 'local' | 'agent';
   /** Provider name, or for 'agent' rows the MCP client's self-reported name. */

@@ -8,7 +8,9 @@
 //! - It aims at the exact window, and the control in it, that had focus at
 //!   the press. If either changed, or the window is gone, nothing is typed:
 //!   the text stays on the clipboard and the user is told. It never brings a
-//!   window forward.
+//!   window forward. Only a control that is a window of its own counts:
+//!   browsers and Electron apps draw their tabs and fields inside one, so a
+//!   move between those is not noticed.
 //! - The paste is confirmed, not assumed. The overlay owns the clipboard
 //!   through a message-only window and offers the text by delayed
 //!   rendering, so Windows has to ask it for the text when someone reads
@@ -103,7 +105,7 @@ impl Left {
                  so Auricle can't type into it."
             }
             Left::KeysHeld => "Keys were still held down, so Auricle didn't paste.",
-            Left::Moved => "You moved to another window or field, so Auricle didn't paste.",
+            Left::Moved => "You moved away from where you started, so Auricle didn't paste.",
             Left::KeystrokeRefused => "Windows refused the paste keystroke.",
             Left::NotRead => "The window didn't take the paste within 3 seconds.",
         }
@@ -133,6 +135,22 @@ pub enum Pasted {
 pub struct Snapshot {
     pub formats: Vec<(u32, Vec<u8>)>,
     pub dropped: usize,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Snapshot {
+    /// One format off the clipboard; no bytes when it couldn't be read. One
+    /// of the `private` formats can be set with no data at all, and then it
+    /// goes back as a zero, so the user's text never goes back without it.
+    fn add(&mut self, format: u32, bytes: Option<Vec<u8>>, private: &[u32]) {
+        match bytes {
+            Some(bytes) => self.formats.push((format, bytes)),
+            None if private.contains(&format) => {
+                self.formats.push((format, 0u32.to_le_bytes().to_vec()));
+            }
+            None => self.dropped += 1,
+        }
+    }
 }
 
 /// Who read the offered text after Ctrl+V, if anyone.
@@ -181,8 +199,9 @@ pub trait Desktop {
     /// Ctrl+V. From the moment before it goes, a read can be the paste.
     fn send_ctrl_v(&self) -> Result<(), String>;
     fn wait_for_read(&self, wait: Duration) -> Read;
-    /// Render the offered text for real, so it stays on the clipboard. False
-    /// when the clipboard is no longer ours, so the text isn't there.
+    /// Render the offered text for real, or on demand when the clipboard is
+    /// busy, so it stays there. False when the clipboard is no longer ours,
+    /// so the text isn't there.
     fn keep(&self) -> bool;
     /// Put `snapshot` back, if the clipboard is still ours.
     fn restore(&self, snapshot: &Snapshot) -> PutBack;
@@ -314,6 +333,14 @@ impl Offer {
         let ours = self.target.is_some_and(|t| t.is_reader(hwnd, pid));
         self.read = Some(if ours { Read::Target } else { Read::Other });
         Some(text)
+    }
+
+    /// The clipboard was too busy to render the text for real. While it is
+    /// still `ours` the text stays on offer, to anyone who asks from now on.
+    /// True when it does.
+    fn stay(&mut self, ours: bool) -> bool {
+        self.armed |= ours;
+        ours
     }
 
     /// The text not yet handed out, to render for real.
@@ -691,12 +718,14 @@ mod win {
         CHANGED.notify_all();
     }
 
-    /// Render the text still on offer for real. False when the clipboard is
-    /// no longer ours. On the owner's own thread, `pumping` answers a reader
-    /// that is waiting on this window while the clipboard is being opened.
+    /// Render the text still on offer for real, or leave it on offer when the
+    /// clipboard can't be opened. False when it is no longer ours. On the
+    /// owner's own thread, `pumping` answers a reader that is waiting on this
+    /// window while the clipboard is being opened.
     fn settle(owner: HWND, pumping: bool) -> bool {
         let Ok(_open) = Open::clipboard(owner, pumping) else {
-            return false;
+            let ours = owns(owner);
+            return lock().stay(ours);
         };
         if !owns(owner) {
             return false;
@@ -815,8 +844,9 @@ mod win {
         }
     }
 
-    /// Everything the open clipboard holds that can be carried.
-    fn snapshot() -> Snapshot {
+    /// Everything the open clipboard holds that can be carried. `private` are
+    /// the ids of [`PRIVATE_FORMATS`].
+    fn snapshot(private: &[u32]) -> Snapshot {
         let mut snap = Snapshot::default();
         // A hung owner never answers for data it renders late, and asking
         // would stall here with the clipboard held, so nothing is read.
@@ -838,13 +868,9 @@ mod win {
                 snap.dropped += 1;
                 continue;
             }
-            match read(format, room) {
-                Some(bytes) => {
-                    room -= bytes.len();
-                    snap.formats.push((format, bytes));
-                }
-                None => snap.dropped += 1,
-            }
+            let bytes = read(format, room);
+            room -= bytes.as_ref().map_or(0, Vec::len);
+            snap.add(format, bytes, private);
         }
         snap
     }
@@ -908,7 +934,7 @@ mod win {
             .map(|name| register(name))
             .collect::<Result<Vec<_>, _>>()?;
         let _open = Open::clipboard(owner, false)?;
-        let snapshot = snapshot();
+        let snapshot = snapshot(&private);
         // SAFETY: the clipboard is open, for our window, which becomes the
         // owner. The lock on the offer is not held across this, as it may
         // message that window.
@@ -1538,6 +1564,17 @@ mod tests {
     }
 
     #[test]
+    fn text_left_on_a_busy_clipboard_goes_to_whoever_asks_later() {
+        let mut offer = Offer::new(utf16z("words"), WIN);
+        assert!(offer.stay(true));
+        assert_eq!(offer.on_request(900, 99), Some(utf16z("words")));
+        // Something was copied over it: the text isn't there to paste.
+        let mut offer = Offer::new(utf16z("words"), WIN);
+        assert!(!offer.stay(false));
+        assert_eq!(offer.on_request(900, 99), None);
+    }
+
+    #[test]
     fn text_still_on_offer_at_exit_is_rendered_not_lost() {
         let mut offer = Offer::new(utf16z("words"), WIN);
         assert_eq!(offer.take(), Some(utf16z("words")));
@@ -1567,6 +1604,28 @@ mod tests {
         for format in [CF_UNICODETEXT, 8, 15, 17, 0xC0FE] {
             assert!(!rebuilt(format) && !unportable(format), "{format:#x}");
         }
+    }
+
+    #[test]
+    fn a_privacy_marker_with_no_data_goes_back_with_the_text() {
+        let private = [0xC001, 0xC002];
+        let mut snap = Snapshot::default();
+        snap.add(CF_UNICODETEXT, Some(utf16z("a password")), &private);
+        snap.add(0xC001, None, &private);
+        snap.add(0xC002, Some(vec![1, 0, 0, 0]), &private);
+        snap.add(0xC0FE, None, &private);
+        assert_eq!(
+            snap,
+            Snapshot {
+                formats: vec![
+                    (CF_UNICODETEXT, utf16z("a password")),
+                    (0xC001, vec![0; 4]),
+                    (0xC002, vec![1, 0, 0, 0]),
+                ],
+                dropped: 1,
+            },
+            "only the format that isn't a marker counts as lost"
+        );
     }
 
     #[test]

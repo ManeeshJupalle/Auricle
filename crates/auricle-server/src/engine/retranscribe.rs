@@ -7,7 +7,8 @@
 //! The meeting keeps the transcript it has until a new one is complete. New
 //! lines are held in memory and change places with the old ones in a single
 //! transaction; a run that is stopped, that fails on any piece of the audio,
-//! or that hears nothing where there were lines before writes nothing.
+//! that hears nothing where there were lines before, or whose audio does not
+//! reach as far as those lines did writes nothing.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -41,6 +42,16 @@ const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 /// How often a start waiting for a run to let go looks again.
 const LET_GO_POLL: Duration = Duration::from_millis(10);
 
+/// How far past the end of its track an old line may begin. A crash costs a
+/// track what was not yet flushed to it, a few seconds at most, and is no
+/// reason to refuse the rest.
+const TRACK_SLACK_MS: u64 = 10_000;
+/// Why a run whose tracks end before the old transcript does is refused. Not
+/// that audio was lost: files from before 0.5.0 leave out the silent stretches,
+/// so a whole one can be shorter than its transcript.
+const AUDIO_INCOMPLETE: &str =
+    "the saved audio ends before this transcript does, or one side of it is missing";
+
 /// Body of `POST /sessions/{id}/retranscribe`. Optional, as is its field.
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct RetranscribeParams {
@@ -54,6 +65,10 @@ pub enum RetranscribeError {
     NotFound,
     /// The meeting has no audio on disk to read — HTTP 409.
     NoAudio,
+    /// Its audio does not reach as far as the lines it has — HTTP 409.
+    AudioIncomplete,
+    /// Some of its lines are still waiting to be saved — HTTP 409.
+    Unsaved,
     /// A meeting is recording or a dictation has the mic — HTTP 409.
     Recording,
     /// Another saved meeting is being transcribed — HTTP 409.
@@ -74,6 +89,10 @@ impl std::fmt::Display for RetranscribeError {
             RetranscribeError::NoAudio => {
                 f.write_str("this meeting has no saved audio to transcribe")
             }
+            RetranscribeError::AudioIncomplete => f.write_str(AUDIO_INCOMPLETE),
+            RetranscribeError::Unsaved => f.write_str(
+                "some of this meeting's lines are not saved yet; transcribe it again once they are",
+            ),
             RetranscribeError::Recording => f.write_str(
                 "a recording or a dictation is in progress; transcribe this meeting again once it ends",
             ),
@@ -252,7 +271,10 @@ impl Engine {
                 end: End::Failed("the run stopped unexpectedly".to_string()),
                 gpu: None,
             };
-            let prepared = match engine.prepare_retranscription(&slot.job, params).await {
+            let prepared = match engine
+                .prepare_retranscription(&slot.job, &tracks, params)
+                .await
+            {
                 Ok(prepared) => prepared,
                 Err(e) => {
                     slot.end = match e {
@@ -327,14 +349,32 @@ impl Engine {
         }
     }
 
-    /// Settings, provider and ledger row, as a meeting's start resolves them.
-    /// A stop ends the wait for a model that is still downloading or loading.
+    /// Whether the run may go ahead at all, then settings, provider and ledger
+    /// row, as a meeting's start resolves them. A stop ends the wait for a model
+    /// that is still downloading or loading.
     async fn prepare_retranscription(
         &self,
         job: &Job,
+        tracks: &[Track],
         params: RetranscribeParams,
     ) -> std::result::Result<Prepared, RetranscribeError> {
         let id = job.session.as_str();
+        // The check below can't see these, and a new transcript would leave
+        // them with none to join.
+        if self.unsaved().contains_key(id) {
+            return Err(RetranscribeError::Unsaved);
+        }
+        // Checked again against what was really read once that is known, but a
+        // run that can only be refused then shouldn't load a model, or send
+        // anyone the audio, first.
+        let (store, session) = (self.store.clone(), id.to_string());
+        let old = crate::api::off_runtime(move || store.get_segments(&session))
+            .await
+            .map_err(RetranscribeError::Internal)?;
+        let lengths: Vec<_> = tracks.iter().map(|t| (t.channel, t.duration_ms)).collect();
+        if !reaches(&lengths, &old) {
+            return Err(RetranscribeError::AudioIncomplete);
+        }
         let store = self.store.clone();
         // Unreadable settings stop the run, as they stop a meeting: going on
         // without them would drop redaction.
@@ -422,6 +462,7 @@ impl Engine {
             language: language.to_string(),
         };
         let mut finals = Vec::new();
+        let mut read = Vec::new();
         let mut before_ms = 0;
         for track in tracks {
             let session = match provider.start_session(&cfg).await {
@@ -434,7 +475,10 @@ impl Engine {
                 events: &self.partial_tx,
             };
             match run.transcribe(track, session).await {
-                Ok(mut heard) => finals.append(&mut heard),
+                Ok((mut heard, read_ms)) => {
+                    finals.append(&mut heard);
+                    read.push((track.channel, read_ms));
+                }
                 Err(end) => return end,
             }
             before_ms += track.duration_ms;
@@ -453,10 +497,14 @@ impl Engine {
         let store = self.store.clone();
         let (session, provider_id) = (id.to_string(), provider.id().to_string());
         let replaced = crate::api::off_runtime(move || {
+            let old = store.get_segments(&session)?;
             // Silence where there were lines says the audio could not be
             // read as it was, not that the meeting was silent.
-            if lines.is_empty() && !store.get_segments(&session)?.is_empty() {
-                return Ok(None);
+            if lines.is_empty() && !old.is_empty() {
+                return Ok(Err("no speech was heard in the saved audio"));
+            }
+            if !reaches(&read, &old) {
+                return Ok(Err(AUDIO_INCOMPLETE));
             }
             let found = store.replace_transcript(
                 &session,
@@ -465,13 +513,13 @@ impl Engine {
                 bleed_finals,
                 unix_secs(),
             )?;
-            Ok(Some((found, lines.len())))
+            Ok(Ok((found, lines.len())))
         })
         .await;
         match replaced {
-            Ok(Some((true, lines))) => End::Replaced(lines),
-            Ok(Some((false, _))) => End::Failed("the meeting was deleted".to_string()),
-            Ok(None) => End::Failed("no speech was heard in the saved audio".to_string()),
+            Ok(Ok((true, lines))) => End::Replaced(lines),
+            Ok(Ok((false, _))) => End::Failed("the meeting was deleted".to_string()),
+            Ok(Err(why)) => End::Failed(why.to_string()),
             Err(e) => End::Failed(format!("the new transcript could not be saved: {e}")),
         }
     }
@@ -508,6 +556,17 @@ fn retained_tracks(meta: &serde_json::Value, sessions_root: &std::path::Path) ->
         .collect()
 }
 
+/// Whether `audio`, how much each channel has, takes in all of `old`. A channel
+/// with lines and no audio at all is one whose track is missing or won't open.
+fn reaches(audio: &[(ChannelId, u64)], old: &[SegmentRow]) -> bool {
+    old.iter().all(|line| {
+        audio.iter().any(|(channel, ms)| {
+            channel_code(*channel) == line.channel
+                && line.t_start_ms <= (ms + TRACK_SLACK_MS) as i64
+        })
+    })
+}
+
 fn samples_to_ms(samples: u64) -> u64 {
     samples * 1000 / TARGET_RATE_HZ as u64
 }
@@ -521,7 +580,8 @@ struct TrackRun<'a> {
 }
 
 impl TrackRun<'_> {
-    /// Read the track as fast as the session takes it, and return its finals.
+    /// Read the track as fast as the session takes it, and return its finals
+    /// and how much of it there was to read.
     ///
     /// A live meeting feeds every chunk and lets a session that falls behind
     /// shed. Here nothing is in a hurry, so a chunk is fed only once the
@@ -532,7 +592,7 @@ impl TrackRun<'_> {
         &self,
         track: &Track,
         mut session: Box<dyn SttSession>,
-    ) -> std::result::Result<Vec<Segment>, End> {
+    ) -> std::result::Result<(Vec<Segment>, u64), End> {
         let failed = |what: &str, e: &dyn std::fmt::Display| End::Failed(format!("{what}: {e}"));
         let mut reader = hound::WavReader::open(&track.path)
             .map_err(|e| failed("the saved audio could not be opened", &e))?;
@@ -593,7 +653,7 @@ impl TrackRun<'_> {
         while let Some(event) = session.next_event().await {
             take(event, &mut finals)?;
         }
-        Ok(finals)
+        Ok((finals, samples_to_ms(read)))
     }
 
     /// Feed the finals among `chunks`, each once the session has room.

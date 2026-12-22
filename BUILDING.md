@@ -20,7 +20,7 @@ erroring when libclang is missing, so the crate's documented
 `WHISPER_DONT_GENERATE_BINDINGS` escape hatch is unreachable. libclang is
 therefore a hard requirement.
 
-`.cargo/config.toml` pins two `[env]` entries for this machine class:
+`.cargo/config.toml` pins two `[env]` paths for this machine class:
 
 ```toml
 [env]
@@ -32,6 +32,12 @@ Adjust both to your machine (a `pip install libclang` wheel's `native/` dir
 works; so does `C:\Program Files\LLVM\bin`). Cargo's `[env]` does **not**
 override variables already set in your environment, so CI or your shell can
 always take precedence by exporting them.
+
+The same table sets `CMAKE_C_FLAGS_RELEASE` and `CMAKE_CXX_FLAGS_RELEASE` to
+CMake's own defaults for MSVC. Without them the `cmake` crate drops `/O2` and
+`NDEBUG` from a release build, and whisper.cpp comes out unoptimized. Cargo
+doesn't track them, so a release build made before they were added keeps its old
+flags until you run `cargo clean --release -p whisper-rs-sys`.
 
 Two more empirical Windows notes:
 
@@ -53,6 +59,10 @@ cargo build --release                        # one self-contained binary
 The UI build must run **before** the release build: rust-embed snapshots
 `crates/auricle-server/ui-dist` at compile time. After that, the exe runs
 anywhere with no Node.
+
+The first build also downloads a prebuilt ONNX Runtime from `cdn.pyke.io` and
+checks it against a fixed hash
+([SECURITY.md](SECURITY.md#a-prebuilt-library-in-the-engine)).
 
 ## Develop
 
@@ -144,7 +154,9 @@ feature the binary still points at the dev server URL and renders a blank
 `--features custom-protocol` explicitly.
 
 Dev iteration: `npx tauri dev` (vite on :1420 with hot reload). Tests:
-`npm test` (vitest) and `cargo test` in `overlay/src-tauri`.
+`npm test` (vitest) and `cargo test` in `overlay/src-tauri`. Set `AURICLE_EXE`
+to an engine's path to have the overlay start that one; only debug builds read
+it.
 
 ### MSI install scope
 
@@ -159,6 +171,10 @@ elevation):
 ```
 msiexec /i "Auricle Copilot_x.y.z_x64_en-US.msi" ALLUSERS=1 MSIINSTALLPERUSER=""
 ```
+
+On a PC other people have accounts on, keep the default folder or install
+machine-wide into Program Files. Their accounts may be able to change the
+program in a folder elsewhere, such as `C:\Auricle`.
 
 Upgrade a machine-wide copy the same way. Tray → **Check for updates** does it
 for you: a copy running from under Program Files is updated with `ALLUSERS=1`,

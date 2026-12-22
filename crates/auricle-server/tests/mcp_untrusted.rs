@@ -78,6 +78,8 @@ async fn server_and_tools_warn_that_transcript_text_is_untrusted() {
     let instructions = init["result"]["instructions"].as_str().unwrap();
     assert!(instructions.contains("untrusted"), "{instructions}");
     assert!(instructions.contains("instructions"), "{instructions}");
+    // On speakers, the microphone hears the call as well.
+    assert!(instructions.contains("'You' included"), "{instructions}");
 
     post(&client, &base)
         .header("mcp-session-id", &session)
@@ -101,5 +103,8 @@ async fn server_and_tools_warn_that_transcript_text_is_untrusted() {
     for tool in tools {
         let description = tool["description"].as_str().unwrap();
         assert!(description.contains("untrusted"), "{tool}");
+        // The one that returns no lines says so of titles.
+        let lines = tool["name"] != "auricle.list_sessions";
+        assert_eq!(description.contains("'You' included"), lines, "{tool}");
     }
 }

@@ -323,7 +323,7 @@ export function Settings() {
             value={str('llm_provider', 'ollama')}
             onChange={(e) => save({ llm_provider: e.target.value })}
           >
-            <option value="ollama">Ollama on this machine</option>
+            <option value="ollama">Ollama</option>
             <option value="groq">Groq in the cloud</option>
             <option value="openai-compat">OpenAI-compatible in the cloud</option>
             <option value="chatgpt">ChatGPT, with your plan</option>
@@ -350,6 +350,11 @@ export function Settings() {
           />
           {saved === 'ollama_model' && <span className="saved">Saved</span>}
         </label>
+        <p className="note">
+          Ollama runs the models you have installed on this machine. One with cloud in its tag, like
+          gpt-oss:120b-cloud, runs on Ollama&rsquo;s servers instead, and what it is given leaves
+          this computer.
+        </p>
         {ollamaMissing && <p className="note">{ollamaMissing}.</p>}
         {ollamaRunsOn && <p className="note">{ollamaRunsOn}</p>}
         {groqReady && (

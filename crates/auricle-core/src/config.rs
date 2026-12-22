@@ -219,7 +219,9 @@ pub struct OllamaConfig {
 impl Default for OllamaConfig {
     fn default() -> Self {
         OllamaConfig {
-            base_url: "http://localhost:11434/v1".to_string(),
+            // Not `localhost`: Ollama listens on 127.0.0.1 only, and that name
+            // tries [::1] first, where another user's program could answer.
+            base_url: "http://127.0.0.1:11434/v1".to_string(),
             model: "llama3.1".to_string(),
         }
     }
@@ -423,6 +425,7 @@ impl Config {
             .map(|key| format!("unknown key `{key}` is ignored, check its spelling"));
         let warnings = others
             .into_iter()
+            .chain(cfg.unencrypted())
             .chain(unknown)
             .map(|warning| format!("{}: {warning}", path.display()))
             .collect();
@@ -445,6 +448,34 @@ impl Config {
         } else {
             Err(Error::Config(problems.join("; ")))
         }
+    }
+
+    /// Endpoints on another machine reached over plain `http://`. Kept out of
+    /// [`problems`](Self::problems), where one the command requires would stop
+    /// it: a server on the user's own network has to keep working.
+    fn unencrypted(&self) -> Vec<String> {
+        let (stt, llm) = (&self.stt, &self.llm);
+        [
+            ("stt.groq-whisper.base_url", &stt.groq_whisper.base_url),
+            ("stt.openai-compat.base_url", &stt.openai_compat.base_url),
+            ("llm.ollama.base_url", &llm.ollama.base_url),
+            ("llm.groq.base_url", &llm.groq.base_url),
+            ("llm.openai-compat.base_url", &llm.openai_compat.base_url),
+            ("llm.chatgpt.auth_url", &llm.chatgpt.auth_url),
+            ("llm.chatgpt.base_url", &llm.chatgpt.base_url),
+        ]
+        .into_iter()
+        .filter(|(_, value)| {
+            url::Url::parse(value).is_ok_and(|url| url.scheme() == "http")
+                && !is_loopback_url(value)
+        })
+        .map(|(key, _)| {
+            format!(
+                "{key} is http:// to another machine, so what is sent there, \
+                 any API key included, travels unencrypted"
+            )
+        })
+        .collect()
     }
 
     /// Each one starts with its dotted key, which [`is_required`] relies on.
@@ -504,26 +535,56 @@ fn is_required(problem: &str, required: &[&str]) -> bool {
     required.iter().any(|key| problem.starts_with(key))
 }
 
-/// Whether a base URL points at this machine.
+/// The host a request to `url` goes to, an IPv6 one without its brackets.
+/// Read by the parser the HTTP client uses, so the two can't disagree over
+/// `https:///host` or `https://host\@localhost`. `None` when it can't be read.
+pub fn url_host(url: &str) -> Option<String> {
+    let url = url::Url::parse(url).ok()?;
+    let host = url.host_str()?.trim_matches(['[', ']']);
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+/// Whether a base URL points at this machine. One whose host can't be read
+/// counts as remote.
 pub fn is_loopback_url(url: &str) -> bool {
-    let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let authority = after_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default();
-    // What follows the last `@` is the host: `http://localhost:1@api.groq.com`
-    // goes to Groq.
-    let authority = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    let host = match authority.strip_prefix('[') {
-        Some(rest) => rest.split(']').next().unwrap_or_default(),
-        None => authority.split(':').next().unwrap_or_default(),
+    url_host(url).is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    })
+}
+
+/// `url` without the `user:password@` it may carry, for a message. Works on
+/// the text, as a value worth reporting may not be a URL at all.
+pub fn without_credentials(url: &str) -> String {
+    let slashes = ['/', '\\'];
+    // The HTTP client takes `https:/host` and `https:host` too.
+    let start = match url.split_once(':') {
+        Some((scheme, rest))
+            if rest.starts_with(slashes)
+                || scheme.eq_ignore_ascii_case("http")
+                || scheme.eq_ignore_ascii_case("https") =>
+        {
+            url.len() - rest.trim_start_matches(slashes).len()
+        }
+        _ => 0,
     };
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
+    let (scheme, rest) = url.split_at(start);
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+    // One of those in a password ends the authority inside it, and what comes
+    // before can still read as a host and a port. So a password is taken to
+    // run from a `:` there to the last `@` of all: a wrong address in a
+    // message is better than part of a password.
+    let within = if authority.contains(':') {
+        rest
+    } else {
+        authority
+    };
+    match within.rfind('@') {
+        Some(at) => format!("{scheme}{}", &rest[at + 1..]),
+        None => url.to_string(),
+    }
 }
 
 fn not_empty(key: &str, value: &str) -> Option<String> {
@@ -556,12 +617,31 @@ fn env_name(key: &str, value: &str) -> Option<String> {
         .then(|| format!("{key} must be the name of an environment variable, not the key itself"))
 }
 
+/// What to call the variable that config key `key` names, in a message: its
+/// name, `value`, if that is written the way variables are, or else the key.
+/// `value` can be the API key itself, pasted there by mistake, and one like
+/// `gsk_...` passes for a name.
+pub fn env_name_shown<'a>(key: &'a str, value: &'a str) -> &'a str {
+    let conventional = !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+    if conventional {
+        value
+    } else {
+        key
+    }
+}
+
 fn http_url(key: &str, value: &str) -> Option<String> {
     let rest = value
         .strip_prefix("http://")
         .or_else(|| value.strip_prefix("https://"));
     let valid = rest.is_some_and(|r| !r.is_empty() && !r.contains(char::is_whitespace));
-    (!valid).then(|| format!("{key} = \"{value}\" is not an http:// or https:// URL"))
+    (!valid).then(|| {
+        let shown = without_credentials(value);
+        format!("{key} = \"{shown}\" is not an http:// or https:// URL")
+    })
 }
 
 /// Matches how `serve` parses it: a literal address, no host names.
@@ -1012,6 +1092,106 @@ token_env = "1"
     }
 
     #[test]
+    fn a_host_is_read_as_the_http_client_reads_it() {
+        for (url, host) in [
+            ("https://api.groq.com/openai/v1", "api.groq.com"),
+            ("http://[::1]:11434/v1", "::1"),
+            ("https://user:pw@llm.example/v1", "llm.example"),
+            ("https:///llm.example/v1", "llm.example"),
+            ("https:/llm.example/v1", "llm.example"),
+            ("https:llm.example/v1", "llm.example"),
+            (r"https://llm.example\@localhost/v1", "llm.example"),
+        ] {
+            assert_eq!(url_host(url).as_deref(), Some(host), "{url}");
+        }
+        for url in ["https:///llm.example/v1", r"https://llm.example\@localhost"] {
+            assert!(!is_loopback_url(url), "{url}");
+        }
+        for url in ["", "localhost:11434/v1", "http://", "http://host:port/v1"] {
+            assert_eq!(url_host(url), None, "{url}");
+            assert!(!is_loopback_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_password_in_a_url_is_left_out_of_messages() {
+        for (url, shown) in [
+            ("https://user:pw@llm.example/v1", "https://llm.example/v1"),
+            ("https://user:p@w@llm.example", "https://llm.example"),
+            ("https:///user:pw@llm.example/v1", "https:///llm.example/v1"),
+            ("https:user:pw@llm.example/v1", "https:llm.example/v1"),
+            ("htps://user:pw@llm.example/v1", "htps://llm.example/v1"),
+            ("user:pw@llm.example:8080/v1", "llm.example:8080/v1"),
+            // One that ends the host early. The last four still parse, with
+            // `user` or `ss` as the host.
+            (
+                "https://user:pa/ss@llm.example/v1",
+                "https://llm.example/v1",
+            ),
+            (
+                "https://user:pa?ss@llm.example/v1",
+                "https://llm.example/v1",
+            ),
+            (
+                "https://user:pa#ss@llm.example/v1",
+                "https://llm.example/v1",
+            ),
+            (r"https://user:pa\ss@llm.example", "https://llm.example"),
+            ("user:pa/ss@llm.example/v1", "llm.example/v1"),
+            ("https://user:#ss@llm.example/v1", "https://llm.example/v1"),
+            ("https://user:/ss@llm.example/v1", "https://llm.example/v1"),
+            (
+                "https://user:12/ss@llm.example/v1",
+                "https://llm.example/v1",
+            ),
+            (
+                "https://user:p@ss/w@llm.example/v1",
+                "https://llm.example/v1",
+            ),
+            // Nothing to hide: as it was written.
+            ("http://127.0.0.1:11434/v1", "http://127.0.0.1:11434/v1"),
+            ("https://llm.example/@v1", "https://llm.example/@v1"),
+            (
+                r"https://llm.example\@localhost/v1",
+                r"https://llm.example\@localhost/v1",
+            ),
+            ("", ""),
+        ] {
+            assert_eq!(without_credentials(url), shown);
+        }
+        let msg = problem("[llm.groq]\nbase_url = \"htps://user:s3cret@llm.example/v1\"\n");
+        assert!(msg.contains("htps://llm.example/v1"), "{msg}");
+        assert!(!msg.contains("s3cret"), "{msg}");
+    }
+
+    #[test]
+    fn a_key_pasted_where_its_name_goes_is_not_shown() {
+        let key = "llm.groq.api_key_env";
+        assert_eq!(env_name_shown(key, "GROQ_API_KEY"), "GROQ_API_KEY");
+        assert_eq!(env_name_shown(key, "MY_KEY_2"), "MY_KEY_2");
+        for pasted in ["gsk_Ab3dEfGh1j", "sk-abc123", "a1b2c3d4e5", ""] {
+            assert_eq!(env_name_shown(key, pasted), key);
+        }
+    }
+
+    #[test]
+    fn plain_http_to_another_machine_warns_and_still_runs() {
+        let root = TempRoot::new("plain-http");
+        let path = root.write_config(
+            "[stt.openai-compat]\nbase_url = \"http://192.168.1.20:8080/v1\"\n\
+             [llm.ollama]\nbase_url = \"http://localhost:11434/v1\"\n\
+             [llm.openai-compat]\nbase_url = \"https://llm.example/v1\"\n",
+        );
+        // Even for a command that needs that very provider.
+        let loaded = Config::discover(Some(&path), None, &["stt.openai-compat."]).unwrap();
+        assert_eq!(loaded.warnings.len(), 1, "{:?}", loaded.warnings);
+        let warning = &loaded.warnings[0];
+        assert!(warning.contains("stt.openai-compat.base_url"), "{warning}");
+        assert!(warning.contains("unencrypted"), "{warning}");
+        loaded.config.validate(ALL).unwrap();
+    }
+
+    #[test]
     fn a_utf8_bom_does_not_break_loading() {
         // Windows PowerShell's `Out-File -Encoding utf8` writes one.
         let root = TempRoot::new("bom");
@@ -1068,7 +1248,7 @@ obsidian = true
     fn llm_defaults_and_overrides() {
         let cfg = Config::parse("").unwrap();
         assert_eq!(cfg.llm.provider, "ollama");
-        assert_eq!(cfg.llm.ollama.base_url, "http://localhost:11434/v1");
+        assert_eq!(cfg.llm.ollama.base_url, "http://127.0.0.1:11434/v1");
         assert_eq!(cfg.llm.groq.api_key_env, "GROQ_API_KEY");
         assert_eq!(cfg.llm.groq.model, "qwen/qwen3.8-27b");
 

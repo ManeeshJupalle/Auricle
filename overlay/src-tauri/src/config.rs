@@ -4,7 +4,7 @@
 //! The overlay doesn't share it: it keeps its own small TOML alongside.
 //! Defaults mirror the `[copilot]` section of the architecture. Missing file
 //! or unparseable content falls back to defaults — a broken config must never
-//! keep the copilot from starting.
+//! keep the copilot from starting, but it is said out loud.
 
 use serde::{Deserialize, Serialize};
 
@@ -107,15 +107,51 @@ impl OverlayConfig {
     }
 
     /// Load from `%LOCALAPPDATA%\auricle\overlay.toml`; defaults when the
-    /// file is absent or invalid.
-    pub fn load() -> OverlayConfig {
-        let Some(dir) = data_dir() else {
-            return OverlayConfig::default();
-        };
-        match std::fs::read_to_string(dir.join("overlay.toml")) {
-            Ok(text) => OverlayConfig::parse(&text),
-            Err(_) => OverlayConfig::default(),
+    /// file is absent or invalid, with a warning for the user when invalid.
+    pub fn load() -> (OverlayConfig, Option<String>) {
+        match data_dir() {
+            Some(dir) => OverlayConfig::read(std::fs::read_to_string(dir.join("overlay.toml"))),
+            None => (OverlayConfig::default(), None),
         }
+    }
+
+    fn read(file: std::io::Result<String>) -> (OverlayConfig, Option<String>) {
+        let mut cfg = OverlayConfig::default();
+        let why = match file {
+            Ok(text) => match toml::from_str(&text) {
+                Ok(cfg) => return (cfg, None),
+                Err(e) => {
+                    // One bad value must not undo the tray's switches, least of
+                    // all the one that keeps the card out of screen shares.
+                    let table: toml::Table = text.parse().unwrap_or_default();
+                    let switch = |key| table.get("overlay")?.get(key)?.as_bool();
+                    let overlay = &mut cfg.overlay;
+                    if let Some(hide) = switch("hide_from_screen_share") {
+                        overlay.hide_from_screen_share = hide;
+                    }
+                    if let Some(offer) = switch("offer_to_record_calls") {
+                        overlay.offer_to_record_calls = offer;
+                    }
+                    let line = e
+                        .span()
+                        .map_or(1, |at| text[..at.start].matches('\n').count() + 1);
+                    format!("line {line}: {}", e.message())
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (cfg, None),
+            Err(e) => e.to_string(),
+        };
+        let shares = if cfg.overlay.hide_from_screen_share {
+            "stays hidden from"
+        } else {
+            "is visible in"
+        };
+        let warning = format!(
+            "overlay.toml could not be read ({why}), so your hotkeys and other settings in it \
+             are not in use. The copilot {shares} screen shares. Fix the file, choose Quit \
+             overlay in the tray, then start Auricle again."
+        );
+        (cfg, Some(warning))
     }
 }
 
@@ -289,6 +325,62 @@ mod tests {
         assert_eq!(cfg.overlay.corner, Corner::TopLeft);
         assert_eq!(cfg.overlay.theme, "light");
         assert_eq!(cfg.overlay.engine_url, "http://127.0.0.1:4820");
+    }
+
+    #[test]
+    fn a_bad_value_is_reported_and_leaves_the_trays_switches_as_they_were() {
+        let text = "[overlay]\nhide_from_screen_share = true\noffer_to_record_calls = false\n\n\
+                    [dictation]\nmode = \"Toggle\"\n";
+        let (cfg, warning) = OverlayConfig::read(Ok(text.to_string()));
+        assert!(cfg.overlay.hide_from_screen_share);
+        assert!(!cfg.overlay.offer_to_record_calls);
+        assert_eq!(cfg.dictation, DictationSection::default());
+        let warning = warning.unwrap();
+        assert!(warning.contains("line 6"), "{warning}");
+        assert!(warning.contains("Toggle"), "{warning}");
+        assert!(warning.contains("stays hidden"), "{warning}");
+        // A second launch only reaches the app that is already running.
+        assert!(warning.contains("choose Quit overlay"), "{warning}");
+
+        // Never asked for, so never claimed.
+        let (cfg, warning) = OverlayConfig::read(Ok("[overlay]\ncorner = 5\n".to_string()));
+        assert_eq!(cfg, OverlayConfig::default());
+        assert!(warning.unwrap().contains("is visible in screen shares"));
+    }
+
+    #[test]
+    fn the_reported_line_is_the_one_with_the_mistake() {
+        for (text, line) in [
+            ("= 5\n", "line 1:"),
+            (
+                "[overlay]\ntheme = \"light\"\ntheme = \"dark\"\n",
+                "line 3:",
+            ),
+            ("[overlay]\r\ntheme = \"light\"\r\n= 5\r\n", "line 3:"),
+            ("[overlay]\n\ncorner = 5\n", "line 3:"),
+        ] {
+            let (_, warning) = OverlayConfig::read(Ok(text.to_string()));
+            let warning = warning.unwrap();
+            assert!(warning.contains(line), "{text:?}: {warning}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_at_all_is_reported_and_a_missing_one_is_not() {
+        use std::io::{Error, ErrorKind};
+        // UTF-16, say, which is how PowerShell can save it.
+        for file in [
+            Ok("[hotkeys\nsummon=".to_string()),
+            Err(Error::new(ErrorKind::InvalidData, "not UTF-8")),
+        ] {
+            let (cfg, warning) = OverlayConfig::read(file);
+            assert_eq!(cfg, OverlayConfig::default());
+            assert!(warning.unwrap().contains("is visible in screen shares"));
+        }
+        let missing = OverlayConfig::read(Err(ErrorKind::NotFound.into()));
+        assert_eq!(missing, (OverlayConfig::default(), None));
+        let fine = OverlayConfig::read(Ok("[overlay]\ntheme = \"light\"\n".to_string()));
+        assert_eq!(fine.1, None);
     }
 
     #[test]

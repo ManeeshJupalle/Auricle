@@ -20,12 +20,13 @@ mod config;
 mod dictate;
 mod dictation;
 mod engine;
+mod listener;
 mod offer;
 mod pill;
 mod sse;
 mod ws;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,9 +38,11 @@ use serde_json::json;
 use tauri::ipc::Channel;
 use tauri::menu::{CheckMenuItem, CheckMenuItemBuilder, MenuBuilder};
 use tauri::tray::TrayIconBuilder;
+use tauri::webview::NewWindowResponse;
 use tauri::{Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut, ShortcutState};
 use tauri_plugin_updater::UpdaterExt;
+use tokio::sync::mpsc::UnboundedSender;
 
 use config::{Corner, OverlayConfig};
 
@@ -52,6 +55,8 @@ const ENGINE_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 const SESSION_END_BUDGET: Duration = Duration::from_secs(4);
 /// How long a confirmed Quit waits for the engine to accept the stop.
 const QUIT_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long Quit waits for a dictation to let go of the mic.
+const DICTATION_END_WAIT: Duration = Duration::from_secs(2);
 /// How long the notice before the installer stays up. The overlay is gone
 /// after the handoff, so this is the last thing it can tell anyone.
 const INSTALL_NOTICE: Duration = Duration::from_secs(10);
@@ -89,6 +94,8 @@ struct AppState {
     dictation_hotkey: Mutex<Result<(), String>>,
     /// The last text dictated, for the tray's Copy last dictation.
     last_dictation: Arc<Mutex<Option<String>>>,
+    /// The way in to the running dictation, for Quit to end it.
+    dictation: UnboundedSender<dictation::Input>,
 }
 
 impl AppState {
@@ -379,6 +386,7 @@ async fn ask_stream(
 #[tauri::command]
 async fn get_health(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
     let state = app.state::<AppState>();
+    listener::check(state.base_url())?;
     let resp = state
         .http
         .get(format!("{}/api/v1/health", state.base_url()))
@@ -459,6 +467,7 @@ fn resize_overlay(app: tauri::AppHandle, window: tauri::Window, height: f64) {
 }
 
 async fn run_tray_action(http: &reqwest::Client, base: &str, action: &str) -> Result<(), String> {
+    listener::check(base)?;
     match action {
         "start" => {
             let resp = http
@@ -503,11 +512,20 @@ async fn run_tray_action(http: &reqwest::Client, base: &str, action: &str) -> Re
     }
 }
 
-/// Stop whatever session is recording, if one is.
-async fn stop_recording(http: &reqwest::Client, base: &str) -> Result<(), String> {
+/// Stop whatever session is recording, if one is. An engine of ours that has
+/// gone silent since is not one that stopped.
+async fn stop_recording(
+    http: &reqwest::Client,
+    base: &str,
+    dir: &std::path::Path,
+) -> Result<(), String> {
     match engine::probe(http, base).await {
         engine::Probe::Engine(health) if health["state"] == "recording" => {
             run_tray_action(http, base, "stop").await
+        }
+        engine::Probe::Engine(_) => Ok(()),
+        probe if engine::owner(dir, &probe) == engine::Owned::Alive => {
+            Err("The engine is not answering.".to_string())
         }
         _ => Ok(()),
     }
@@ -517,8 +535,8 @@ async fn stop_recording(http: &reqwest::Client, base: &str) -> Result<(), String
 /// until it has, or until `budget` runs out: nothing past this point is ours
 /// to wait for, and an engine still stopping is left for crash recovery.
 /// `owner` runs off the runtime so that it counts against the budget, since
-/// against an older engine it runs `tasklist`, which can't be cut short. For
-/// the same reason this watches only the port, not `stop_engine`'s process.
+/// against an older engine it reads the process list, which can't be cut short.
+/// For the same reason this watches only the port, not `stop_engine`'s process.
 async fn stop_engine_for_session_end(
     http: &reqwest::Client,
     base: &str,
@@ -565,13 +583,44 @@ async fn quit_step(
     guard: &Mutex<engine::QuitGuard>,
 ) -> engine::QuitStep {
     let probe = engine::probe(http, base).await;
-    let recording =
-        matches!(&probe, engine::Probe::Engine(health) if health["state"] == "recording");
+    let seen = match &probe {
+        engine::Probe::Engine(health) if health["state"] == "recording" => engine::Seen::Recording,
+        engine::Probe::Engine(_) => engine::Seen::Idle,
+        _ => engine::Seen::Silent,
+    };
     let owned = engine::owner(dir, &probe);
-    guard
-        .lock()
-        .unwrap()
-        .press(owned, recording, Instant::now())
+    guard.lock().unwrap().press(owned, seen, Instant::now())
+}
+
+/// End the overlay's own dictation and wait for the mic to close: the engine
+/// outlives this process, and would listen on with no pill to show it. Goes
+/// through the dictation's own Esc, which does nothing when none is running,
+/// so nobody else's can be ended by it.
+async fn end_dictation(
+    http: &reqwest::Client,
+    base: &str,
+    dictation: &UnboundedSender<dictation::Input>,
+) {
+    let _ = dictation.send(dictation::Input::Escape);
+    let ended = async {
+        loop {
+            match engine::probe(http, base).await {
+                engine::Probe::Engine(health) if health["dictating"] == true => {}
+                // Perhaps too busy to answer. A cancel it hasn't read yet is
+                // lost once this process is gone, so it gets all the time.
+                engine::Probe::Down => {}
+                _ => return,
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let _ = tokio::time::timeout(DICTATION_END_WAIT, ended).await;
+}
+
+async fn leave(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    end_dictation(&state.http, state.base_url(), &state.dictation).await;
+    app.exit(0);
 }
 
 /// Quit leaves the engine running by design, so a recording of ours has to
@@ -579,9 +628,9 @@ async fn quit_step(
 /// has to be accepted; the engine finishes saving the session on its own.
 async fn quit(app: tauri::AppHandle) {
     let state = app.state::<AppState>();
-    let (http, base) = (&state.http, state.base_url());
-    match quit_step(http, base, &engine_dir(), &state.quit_guard).await {
-        engine::QuitStep::Exit => app.exit(0),
+    let (http, base, dir) = (&state.http, state.base_url(), engine_dir());
+    match quit_step(http, base, &dir, &state.quit_guard).await {
+        engine::QuitStep::Exit => leave(&app).await,
         engine::QuitStep::Warn => notify(
             &app,
             format!(
@@ -590,12 +639,21 @@ async fn quit(app: tauri::AppHandle) {
                 engine::QUIT_CONFIRM_WINDOW.as_secs()
             ),
         ),
+        engine::QuitStep::WarnSilent => notify(
+            &app,
+            format!(
+                "The engine isn't answering, and it may still be recording. Choose Quit overlay \
+                 again within {} seconds to exit and leave it running, with nothing to show it \
+                 until you open Auricle again. Do nothing to stay.",
+                engine::QUIT_CONFIRM_WINDOW.as_secs()
+            ),
+        ),
         engine::QuitStep::StopThenExit => {
-            let stopped = tokio::time::timeout(QUIT_STOP_TIMEOUT, stop_recording(http, base))
+            let stopped = tokio::time::timeout(QUIT_STOP_TIMEOUT, stop_recording(http, base, &dir))
                 .await
                 .unwrap_or_else(|_| Err("The engine did not answer.".to_string()));
             match stopped {
-                Ok(()) => app.exit(0),
+                Ok(()) => leave(&app).await,
                 Err(e) => notify(
                     &app,
                     format!("Still recording, so Auricle stayed open. {e}"),
@@ -794,7 +852,9 @@ async fn watch_engine(app: tauri::AppHandle) {
     let state = app.state::<AppState>();
     let (http, base, dir) = (&state.http, state.base_url(), engine_dir());
     let exe = engine::resolve_engine_exe(
-        std::env::var_os("AURICLE_EXE").map(PathBuf::from),
+        std::env::var_os("AURICLE_EXE")
+            .filter(|_| cfg!(debug_assertions))
+            .map(PathBuf::from),
         std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
@@ -815,7 +875,7 @@ async fn watch_engine(app: tauri::AppHandle) {
     // As of the last probe that found the engine: what a crash would end.
     let mut was_recording = false;
     let mut notices: Option<(AbortHandle, Arc<AtomicBool>)> = None;
-    let told = Arc::new(Mutex::new(HashSet::new()));
+    let told = Arc::new(Mutex::new(HashMap::new()));
 
     loop {
         let probe = engine::probe(http, base).await;
@@ -858,9 +918,11 @@ async fn watch_engine(app: tauri::AppHandle) {
             } else {
                 attached = false;
                 let owned = engine::owned(&dir);
-                let squatted = probe == engine::Probe::Squatter;
+                let foreign = probe == engine::Probe::Foreign;
+                let squatted = foreign || probe == engine::Probe::Squatter;
                 match watch.unhealthy(squatted, owned, Instant::now()) {
                     engine::Step::Wait => {}
+                    engine::Step::Squatted if foreign => notify(&app, listener::refusal(base)),
                     engine::Step::Squatted => notify(&app, engine::squatter_message(base)),
                     engine::Step::Hung => notify(&app, engine::HUNG_MESSAGE),
                     engine::Step::GaveUp => {
@@ -917,29 +979,25 @@ async fn watch_engine(app: tauri::AppHandle) {
 }
 
 /// Hears the engine's events while it is up, for what a meeting loses on the
-/// way: its transcription stopping by itself, or a side not recorded from the
-/// device asked for. The dashboard says so too, but it may not be open, and
-/// the person is likely in the call rather than in Auricle. Always on rather
-/// than per recording: a refused key can end a meeting before a probe has
-/// seen it start. Returns the way to stop it, and whether it has ended.
+/// way: its transcription stopping by itself, a side not recorded from the
+/// device asked for, or lines that can't be saved. The dashboard says so too,
+/// but it may not be open, and the person is likely in the call rather than in
+/// Auricle. Always on rather than per recording: a refused key can end a
+/// meeting before a probe has seen it start. Returns the way to stop it, and
+/// whether it has ended.
 fn listen_for_notices(
     app: &tauri::AppHandle,
     http: reqwest::Client,
     base: String,
-    told: Arc<Mutex<HashSet<String>>>,
+    told: Arc<Mutex<HashMap<String, engine::Told>>>,
 ) -> (AbortHandle, Arc<AtomicBool>) {
     let (handle, registration) = AbortHandle::new_pair();
     let ended = Arc::new(AtomicBool::new(false));
     let (app, done) = (app.clone(), ended.clone());
     tauri::async_runtime::spawn(async move {
         let _ = ws::listen(&http, &base, registration, |event| {
-            let Some((key, notice)) =
-                engine::transcription_notice(&event).or_else(|| engine::device_notice(&event))
-            else {
-                return;
-            };
-            // Once each: every channel that stops sends its own.
-            if told.lock().unwrap().insert(key) {
+            let notice = engine::notice(&event, &mut told.lock().unwrap(), Instant::now());
+            if let Some(notice) = notice {
                 notify(&app, notice);
             }
         })
@@ -973,11 +1031,22 @@ fn focus_dashboard(app: &tauri::AppHandle) -> bool {
     true
 }
 
+/// Whether a link the dashboard opens in a new window goes to the browser:
+/// only the sites it links to, by exact name and over https.
+fn opens_in_browser(url: &tauri::Url) -> bool {
+    url.scheme() == "https"
+        && matches!(
+            url.host_str(),
+            Some("github.com" | "chatgpt.com" | "auth.openai.com")
+        )
+}
+
 /// Open (or refocus) the dashboard window: the engine's web dashboard in
 /// its own webview instead of a browser tab, so the whole product is one
 /// app. The page keeps its engine origin (http://127.0.0.1:4820), so the
 /// daemon's same-origin defense applies to it exactly as to a browser
-/// tab; the webview gets no Tauri IPC (capabilities target "main" only).
+/// tab; the webview gets no Tauri IPC, since that origin isn't the app's own
+/// and no capability grants it any.
 fn open_dashboard(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         if focus_dashboard(&app) || DASHBOARD_OPENING.swap(true, Ordering::SeqCst) {
@@ -994,10 +1063,10 @@ fn open_dashboard(app: tauri::AppHandle) {
         while !engine::health_ok(&http, &base).await {
             if tokio::time::Instant::now() >= deadline {
                 summon(&app, false);
-                let _ = app.emit(
-                    "tray-error",
-                    "dashboard: the engine is not answering".to_string(),
-                );
+                let why = listener::check(&base)
+                    .err()
+                    .unwrap_or_else(|| "dashboard: the engine is not answering".to_string());
+                let _ = app.emit("tray-error", why);
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -1016,9 +1085,27 @@ fn open_dashboard(app: tauri::AppHandle) {
         if focus_dashboard(&app) {
             return;
         }
+        let opener = app.clone();
         let built = WebviewWindowBuilder::new(&app, "dashboard", WebviewUrl::External(url))
             .title("Auricle Dashboard")
             .inner_size(1200.0, 800.0)
+            // Nothing the page shows or is typed into it is written to disk,
+            // and nothing planted at this address outlives the overlay.
+            .incognito(true)
+            .general_autofill_enabled(false)
+            // The window opens no others. No shell, so nothing in the URL is
+            // interpreted.
+            .on_new_window(move |url, _| {
+                if opens_in_browser(&url) {
+                    let opened = std::process::Command::new("rundll32")
+                        .args(["url.dll,FileProtocolHandler", url.as_str()])
+                        .spawn();
+                    if let Err(e) = opened {
+                        notify(&opener, format!("{url} could not be opened: {e}"));
+                    }
+                }
+                NewWindowResponse::Deny
+            })
             .build();
         if let Err(e) = built {
             summon(&app, false);
@@ -1091,8 +1178,8 @@ fn tray_action(app: tauri::AppHandle, action: &'static str) {
 }
 
 pub fn run() {
-    let cfg = OverlayConfig::load();
-    let mut warnings: Vec<String> = Vec::new();
+    let (cfg, unread) = OverlayConfig::load();
+    let mut warnings: Vec<String> = unread.into_iter().collect();
 
     // Parse hotkeys up front so registration failures are visible, not
     // silent no-ops (Global Rule: conflicts surface a warning).
@@ -1196,6 +1283,7 @@ pub fn run() {
                 None => Err(format!("\"{}\" is not a hotkey", cfg.hotkeys.dictate)),
             }),
             last_dictation: Arc::default(),
+            dictation: dictation_tx.clone(),
         })
         .manage(calls::Calls::default())
         .manage(offer::OfferState::default())
@@ -1218,6 +1306,12 @@ pub fn run() {
                         ));
                     }
                 }
+            }
+            // The dashboard's searches, titles and cached pages used to stay
+            // in the web view's profile, which the card shares and keeps
+            // nothing in.
+            if let Some(card) = app.get_webview_window("main") {
+                let _ = card.clear_all_browsing_data();
             }
             // Built now, hidden, so a dictation never waits on a webview.
             // Without it dictation still pastes, so it is no reason to stop.
@@ -1383,6 +1477,8 @@ pub fn run() {
             }
             _ => {}
         })
+        // A window can call one only if permissions/commands.toml names it in
+        // a permission that the window's capability lists.
         .invoke_handler(tauri::generate_handler![
             ask_stream,
             get_health,
@@ -1448,7 +1544,8 @@ mod install_scope_tests {
 mod tests {
     use super::*;
     use engine::tests::{
-        closed_port, fake_engine, record_pid, temp_dir, IDLE, OUR_PID, RECORDING, RECORDING_OURS,
+        closed_port, engine_process, fake_engine, record_pid, temp_dir, IDLE, OUR_PID, RECORDING,
+        RECORDING_OURS,
     };
     use engine::{Owned, QuitStep};
 
@@ -1484,7 +1581,8 @@ mod tests {
     async fn stopping_on_quit_stops_the_active_recording() {
         let engine = fake_engine(RECORDING, 202, false);
         let http = reqwest::Client::new();
-        stop_recording(&http, &engine.base).await.unwrap();
+        let dir = temp_dir("stop-rec");
+        stop_recording(&http, &engine.base, &dir).await.unwrap();
         let posts = engine.posts.lock().unwrap();
         assert_eq!(posts.len(), 1);
         assert!(
@@ -1497,14 +1595,148 @@ mod tests {
     async fn stopping_on_quit_leaves_an_idle_engine_alone() {
         let engine = fake_engine(IDLE, 202, false);
         let http = reqwest::Client::new();
-        stop_recording(&http, &engine.base).await.unwrap();
+        let dir = temp_dir("stop-idle");
+        stop_recording(&http, &engine.base, &dir).await.unwrap();
         assert!(engine.posts.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn stopping_on_quit_is_fine_with_no_engine_at_all() {
         let http = reqwest::Client::new();
-        assert_eq!(stop_recording(&http, &closed_port()).await, Ok(()));
+        let dir = temp_dir("stop-down");
+        assert_eq!(stop_recording(&http, &closed_port(), &dir).await, Ok(()));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn quit_treats_our_engine_that_will_not_answer_as_possibly_recording() {
+        let http = reqwest::Client::new();
+        let dir = temp_dir("quit-silent");
+        let mut child = engine_process(&dir);
+        record_pid(&dir, child.id());
+        let (guard, port) = (Mutex::default(), closed_port());
+
+        let first = quit_step(&http, &port, &dir, &guard).await;
+        let second = quit_step(&http, &port, &dir, &guard).await;
+        // Gone silent between the confirm and the stop.
+        let stopped = stop_recording(&http, &port, &dir).await;
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!((first, second), (QuitStep::WarnSilent, QuitStep::Exit));
+        assert!(stopped.unwrap_err().contains("not answering"));
+    }
+
+    /// An engine whose /health says a dictation runs for the first `polls`
+    /// reads.
+    fn dictating_engine(polls: usize) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for (n, mut s) in listener.incoming().flatten().enumerate() {
+                let _ = s.read(&mut [0u8; 2048]);
+                let body = json!({
+                    "status": "ok", "version": "0.3.0", "state": "idle", "dictating": n < polls,
+                })
+                .to_string();
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        base
+    }
+
+    #[tokio::test]
+    async fn quitting_ends_a_dictation_and_waits_for_the_mic_to_close() {
+        let http = reqwest::Client::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let base = dictating_engine(3);
+        end_dictation(&http, &base, &tx).await;
+        assert_eq!(rx.try_recv(), Ok(dictation::Input::Escape));
+        let after = engine::probe(&http, &base).await;
+        assert!(
+            matches!(&after, engine::Probe::Engine(h) if h["dictating"] == false),
+            "{after:?}"
+        );
+
+        // An engine that never lets go can't hold the exit up for long.
+        let started = Instant::now();
+        end_dictation(&http, &dictating_engine(usize::MAX), &tx).await;
+        assert!(started.elapsed() < DICTATION_END_WAIT * 3);
+    }
+
+    #[tokio::test]
+    async fn quitting_ends_a_dictation_of_an_engine_too_busy_to_answer() {
+        let http = reqwest::Client::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        // Takes the connection and never gets to it.
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", busy.local_addr().unwrap());
+        let started = Instant::now();
+        end_dictation(&http, &base, &tx).await;
+        assert_eq!(rx.try_recv(), Ok(dictation::Input::Escape));
+        // The cancel is lost if this process is gone before it is read.
+        assert!(started.elapsed() >= DICTATION_END_WAIT);
+        assert!(started.elapsed() < DICTATION_END_WAIT * 3);
+    }
+
+    #[tokio::test]
+    async fn quitting_without_a_dictation_changes_nothing_and_does_not_wait() {
+        let mut idle = dictation::Dictation::new(config::DictationMode::Toggle);
+        assert_eq!(idle.on(dictation::Input::Escape), []);
+
+        let http = reqwest::Client::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let started = Instant::now();
+        end_dictation(&http, &dictating_engine(0), &tx).await;
+        // An engine from before `dictating` was reported.
+        let old = fake_engine(IDLE, 202, false);
+        end_dictation(&http, &old.base, &tx).await;
+        assert!(old.posts.lock().unwrap().is_empty());
+        assert!(started.elapsed() < DICTATION_END_WAIT);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn no_recording_is_started_through_another_accounts_program() {
+        let http = reqwest::Client::new();
+        let not_ours = listener::tests::NOT_OURS;
+        for action in ["start", "stop"] {
+            let err = run_tray_action(&http, not_ours, action).await.unwrap_err();
+            assert!(err.contains("Another account's program"), "{err}");
+        }
+        let err = dictation::start(&http, not_ours).await.unwrap_err();
+        assert!(err.contains("Another account's program"), "{err}");
+        let err = dictation::stop(&http, not_ours, None).await.unwrap_err();
+        let dictation::EndError::Failed(why) = err else {
+            panic!("{err:?}");
+        };
+        assert!(why.contains("Another account's program"), "{why}");
+    }
+
+    #[test]
+    fn only_the_dashboards_own_https_links_open_in_the_browser() {
+        let opens = |url: &str| opens_in_browser(&url.parse().unwrap());
+        assert!(opens("https://github.com/ManeeshJupalle/Auricle/issues"));
+        assert!(opens("https://chatgpt.com/settings/usage"));
+        assert!(opens("https://auth.openai.com/oauth/authorize?state=1"));
+        for url in [
+            "http://github.com/",
+            "https://github.com.example.net/",
+            "https://github.com@example.net/",
+            "https://example.net/?https://github.com",
+            "file:///C:/Windows/System32/calc.exe",
+            "ms-settings:privacy",
+            "http://127.0.0.1:4820/",
+        ] {
+            assert!(!opens(url), "{url}");
+        }
     }
 
     #[tokio::test]

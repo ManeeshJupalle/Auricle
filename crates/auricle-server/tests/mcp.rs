@@ -162,8 +162,7 @@ async fn mcp_is_absent_until_the_setting_turns_it_on() {
     let (base, _engine) = spawn("gate").await;
     let client = reqwest::Client::new();
 
-    // Off by default. A 404 (not a 403) so a disabled endpoint is
-    // indistinguishable from one that was never built.
+    // Off by default, and a disabled endpoint answers 404.
     let resp = post(&client, &base)
         .json(&initialize_body())
         .send()
@@ -461,6 +460,117 @@ async fn a_read_is_attributed_to_the_meeting_actually_read() {
         row["items"], expected as i64,
         "the ledger must size everything the response disclosed"
     );
+}
+
+/// Every agent read on the ledger of one kind, newest first.
+async fn reads(client: &reqwest::Client, base: &str, kind: &str) -> Vec<serde_json::Value> {
+    let ledger: serde_json::Value = client
+        .get(format!("{base}/api/v1/egress"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rows = ledger["entries"].as_array().unwrap().iter();
+    rows.filter(|r| r["kind"] == kind).cloned().collect()
+}
+
+/// A meeting's words stay in the live window for minutes after it stops, so
+/// the meeting recording now, or none, is not the one that was read.
+#[tokio::test]
+async fn a_live_read_is_filed_under_the_meeting_the_words_came_from() {
+    let (base, engine) = spawn_with("live-attribution", Some(Arc::new(SecretProvider))).await;
+    let client = reqwest::Client::new();
+    enable_mcp(&base, &client).await;
+    let session = handshake(&client, &base).await;
+
+    // Reads the live transcript once the meeting is over.
+    let first = recorded_meeting(&client, &base, &engine, &session).await;
+    let rows = reads(&client, &base, "live_transcript").await;
+    assert_eq!(rows[0]["session_id"], first, "{rows:?}");
+
+    // Two meetings' words in the window: no one of them owns the read.
+    recorded_meeting(&client, &base, &engine, &session).await;
+    let rows = reads(&client, &base, "live_transcript").await;
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0]["session_id"].is_null(), "{rows:?}");
+}
+
+/// The gate looks at the setting when a request's headers arrive. A client can
+/// send those and hold back the body.
+#[tokio::test]
+async fn a_call_held_open_while_mcp_is_turned_off_reads_nothing() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (base, engine) = spawn("held-call").await;
+    let client = reqwest::Client::new();
+    enable_mcp(&base, &client).await;
+    let store = engine.store();
+    store
+        .create_session("s1", "t", 1_700_000_000, "x", &serde_json::json!({}))
+        .unwrap();
+    store
+        .insert_segment("s1", ChannelId::Mic, "You", 0, 900, SECRET, "x")
+        .unwrap();
+    let session = handshake(&client, &base).await;
+
+    let addr = base.strip_prefix("http://").unwrap();
+    let body = serde_json::json!({
+        "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+        "params": { "name": "auricle.get_session", "arguments": { "id": "s1" } }
+    })
+    .to_string();
+    let head = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\
+         Accept: application/json, text/event-stream\r\nContent-Type: application/json\r\n\
+         Mcp-Session-Id: {session}\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let mut held = tokio::net::TcpStream::connect(addr).await.unwrap();
+    held.write_all(head.as_bytes()).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    store
+        .set_setting("mcp_enabled", &serde_json::json!(false))
+        .unwrap();
+    held.write_all(body.as_bytes()).await.unwrap();
+
+    let mut answer = String::new();
+    let read = held.read_to_string(&mut answer);
+    tokio::time::timeout(std::time::Duration::from_secs(10), read)
+        .await
+        .expect("an answer")
+        .unwrap();
+    assert!(!answer.contains(SECRET), "{answer}");
+    assert!(answer.contains("switched off"), "past the gate: {answer}");
+    assert!(reads(&client, &base, "session_read").await.is_empty());
+}
+
+/// The client writes its own name, and every row repeats it.
+#[tokio::test]
+async fn a_clients_name_goes_on_the_ledger_short_and_plain() {
+    let (base, _engine) = spawn("client-name-odd").await;
+    let client = reqwest::Client::new();
+    enable_mcp(&base, &client).await;
+
+    for (sent, kept) in [
+        (format!("\u{202e}{}\n", "x".repeat(5_000)), "x".repeat(100)),
+        (
+            "Cursor \u{2066}(\u{e9}t\u{e9})\u{2069}".to_string(),
+            "Cursor (\u{e9}t\u{e9})".to_string(),
+        ),
+        ("\u{200f} \u{7}".to_string(), "unknown".to_string()),
+    ] {
+        let mut hello = initialize_body();
+        hello["params"]["clientInfo"]["name"] = sent.into();
+        let resp = post(&client, &base).json(&hello).send().await.unwrap();
+        let session = resp.headers()["mcp-session-id"]
+            .to_str()
+            .unwrap()
+            .to_string();
+        live_transcript(&client, &base, &session).await;
+        let rows = reads(&client, &base, "live_transcript").await;
+        assert_eq!(rows[0]["provider"], kept);
+    }
 }
 
 /// rmcp synthesizes peer info from its own build identity on stateless calls,

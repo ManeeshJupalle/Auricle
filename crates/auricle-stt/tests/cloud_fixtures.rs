@@ -202,6 +202,7 @@ async fn batch_does_not_retry_client_errors() {
         }
         other => panic!("expected error event, got {other:?}"),
     }
+    assert_eq!(session.drops().finals, 1, "its words are on record as lost");
     let finals = session.finish().await.unwrap();
     assert!(finals.is_empty());
 }
@@ -515,5 +516,6 @@ async fn batch_gives_up_after_max_attempts() {
         }
         other => panic!("expected error event, got {other:?}"),
     }
+    assert_eq!(session.drops().finals, 1, "its words are on record as lost");
     session.finish().await.unwrap();
 }

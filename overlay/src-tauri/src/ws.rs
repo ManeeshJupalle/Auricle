@@ -113,6 +113,7 @@ async fn read_events(
     base_url: &str,
     mut on_event: impl FnMut(serde_json::Value),
 ) -> Result<(), String> {
+    crate::listener::check(base_url)?;
     let resp = http
         .get(format!("{base_url}/ws/live"))
         .header(CONNECTION, "upgrade")
@@ -275,6 +276,17 @@ mod tests {
         handle.abort();
         let ended = tokio::time::timeout(Duration::from_secs(5), run).await;
         assert_eq!(ended.expect("ends once stopped").unwrap(), Ok(()));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn another_accounts_program_is_not_listened_to() {
+        let (_handle, stop) = AbortHandle::new_pair();
+        let http = reqwest::Client::new();
+        let err = listen(&http, crate::listener::tests::NOT_OURS, stop, |_| {})
+            .await
+            .unwrap_err();
+        assert!(err.contains("Another account's program"), "{err}");
     }
 
     #[tokio::test]

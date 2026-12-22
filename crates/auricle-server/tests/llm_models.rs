@@ -112,6 +112,67 @@ async fn model_list_error_paths() {
         .unwrap()
         .contains("AURICLE_TEST_NO_SUCH_KEY_MODELS"));
     assert_eq!(groq.received_requests().await.unwrap().len(), asked);
+
+    // The key itself where its name goes -> still 409, without repeating it.
+    let mut cfg = groq_config(&groq.uri());
+    cfg.llm.groq.api_key_env = "gsk_Ab3dEfGh1jKlMnOpQrSt".to_string();
+    let (base, _engine) = spawn_server(cfg, "pasted-key").await;
+    let r = reqwest::get(format!("{base}/api/v1/llm/groq/models"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    let said = r.text().await.unwrap();
+    assert!(said.contains("llm.groq.api_key_env"), "{said}");
+    assert!(!said.contains("gsk_"), "{said}");
+}
+
+/// Someone who moved from the config file's cloud provider to Ollama in
+/// Settings must not be moved back by one failed read.
+#[tokio::test]
+async fn nothing_is_sent_while_the_provider_setting_cannot_be_read() {
+    let groq = MockServer::start().await;
+    let mut cfg = groq_config(&groq.uri());
+    cfg.llm.provider = "groq".to_string();
+    let (base, engine) = spawn_server(cfg, "unreadable").await;
+    let store = engine.store();
+    store
+        .create_session("sess1", "t", 1_700_000_000, "x", &serde_json::json!({}))
+        .unwrap();
+    store
+        .insert_segment("sess1", ChannelId::Mic, "You", 0, 900, "a secret", "x")
+        .unwrap();
+    store
+        .set_setting("llm_provider", &serde_json::json!("ollama"))
+        .unwrap();
+    rusqlite::Connection::open(engine.data_root().join("auricle.db"))
+        .unwrap()
+        .execute_batch("ALTER TABLE settings RENAME TO settings_gone")
+        .unwrap();
+
+    let client = reqwest::Client::new();
+    let summary = client
+        .post(format!("{base}/api/v1/sessions/sess1/summarize"))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(summary.status(), 500);
+    let ask = client
+        .post(format!("{base}/api/v1/ask"))
+        .json(&serde_json::json!({"question": "what was said?"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(!ask.status().is_success(), "{}", ask.status());
+    // The dashboard takes its choice for a summary from here.
+    let providers = client
+        .get(format!("{base}/api/v1/providers"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(providers.status(), 500);
+
+    assert!(groq.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]

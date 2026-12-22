@@ -1,7 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { api, appendPage, PagedLoads } from './api';
-import { canPick, firstUseNote, serverDefault, startBody } from './components/Sidebar';
-import type { ProviderInfo } from './types';
+import {
+  canPick,
+  firstUseNote,
+  fmtDuration,
+  serverDefault,
+  startBody,
+} from './components/Sidebar';
+import type { ProviderInfo, SessionSummary } from './types';
 
 const provider = (id: string, ready: boolean, isDefault = false): ProviderInfo => ({
   id,
@@ -46,6 +52,27 @@ describe('provider picker', () => {
   it('says nothing about a download once the model is there', () => {
     expect(canPick(provider('whisper-local', true))).toBe(true);
     expect(firstUseNote(provider('whisper-local', true))).toBe(false);
+  });
+});
+
+describe('a meeting with no end time', () => {
+  const open: SessionSummary = {
+    id: 's1',
+    title: 'Standup',
+    started_at: 1_790_000_000,
+    ended_at: null,
+    stt_provider: 'deepgram',
+    meta: {},
+  };
+
+  it('is recording only while it is the one the engine has open', () => {
+    expect(fmtDuration(open, 's1')).toBe('Recording');
+    expect(fmtDuration(open, 's2')).toBe('Length unknown');
+    expect(fmtDuration(open, null)).toBe('Length unknown');
+  });
+
+  it('has a length once the end is known', () => {
+    expect(fmtDuration({ ...open, ended_at: 1_790_000_600 }, null)).toBe('10 min');
   });
 });
 

@@ -25,6 +25,8 @@ struct Probe {
     hold: AtomicBool,
     /// Refuse the Nth `start_session` call (1-based); 0 refuses none.
     refuse_call: AtomicUsize,
+    /// Panic in the task that feeds the session.
+    panic_on_feed: AtomicBool,
     /// Queued on every session as if its worker had reported it.
     notice: Mutex<Option<String>>,
     drops: Mutex<SttDrops>,
@@ -41,6 +43,7 @@ impl Probe {
             closed: 0.into(),
             hold: false.into(),
             refuse_call: 0.into(),
+            panic_on_feed: false.into(),
             notice: Mutex::new(None),
             drops: Mutex::new(SttDrops::default()),
             languages: Mutex::new(Vec::new()),
@@ -114,6 +117,9 @@ impl SttProvider for FakeProvider {
 #[async_trait]
 impl SttSession for FakeSession {
     async fn feed(&mut self, _chunk: AudioChunk) -> Result<()> {
+        if self.probe.panic_on_feed.load(Ordering::SeqCst) {
+            panic!("a fault while transcribing");
+        }
         Ok(())
     }
     async fn next_event(&mut self) -> Option<SttEvent> {
@@ -539,6 +545,73 @@ async fn persistence_failure_closes_the_stt_sessions() {
         .unwrap();
     let id = engine.start_session(wav_params()).await.unwrap();
     stop_and_wait(&engine, &id).await;
+}
+
+// ---------- a meeting that fails while it runs ----------
+
+#[tokio::test]
+async fn a_meeting_whose_transcription_dies_stops_and_says_so() {
+    let (engine, probe) = engine("driver-panic");
+    let mut events = engine.subscribe_important();
+    probe.panic_on_feed.store(true, Ordering::SeqCst);
+
+    // The fixture has speech in it, so the first chunk of that is the end.
+    let id = engine.start_session(wav_params()).await.unwrap();
+    let error = next_event(&mut events, |ev| matches!(ev, WsEvent::Error { .. })).await;
+    assert!(
+        matches!(&error, WsEvent::Error { session, message }
+            if *session == id && message.contains("part of the recording failed")),
+        "{error:?}"
+    );
+    until("session to stop", || engine.lifecycle_state() == "idle").await;
+    let session = engine.store().get_session(&id).unwrap().unwrap();
+    assert!(session.ended_at.is_some());
+
+    probe.panic_on_feed.store(false, Ordering::SeqCst);
+    let next = engine.start_session(wav_params()).await.unwrap();
+    stop_and_wait(&engine, &next).await;
+}
+
+#[tokio::test]
+async fn an_end_the_database_refuses_is_recorded_once_it_takes_it() {
+    let (engine, probe) = engine("late-end");
+    *probe.drops.lock().unwrap() = SttDrops {
+        chunks: 3,
+        finals: 1,
+    };
+    let mut events = engine.subscribe_important();
+    let id = engine.start_session(wav_params()).await.unwrap();
+    // As a full disk would, for longer than the stop goes on trying.
+    let db = rusqlite::Connection::open(engine.data_root().join("auricle.db")).unwrap();
+    db.execute_batch("ALTER TABLE sessions RENAME TO sessions_away")
+        .unwrap();
+
+    stop_and_wait(&engine, &id).await;
+    let stopped_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let error = next_event(&mut events, |ev| matches!(ev, WsEvent::Error { .. })).await;
+    assert!(
+        matches!(&error, WsEvent::Error { message, .. } if message.contains("session end")),
+        "{error:?}"
+    );
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    db.execute_batch("ALTER TABLE sessions_away RENAME TO sessions")
+        .unwrap();
+    let store = engine.store();
+    let row = || store.get_session(&id).unwrap().unwrap();
+    assert_eq!(row().ended_at, None);
+    until("the end to be recorded", || row().ended_at.is_some()).await;
+    assert!(
+        row().ended_at.unwrap() <= stopped_at,
+        "the time it stopped, not the time it could be written"
+    );
+    until("the losses to be recorded", || {
+        row().meta["dropped"]["mic"]["stt_finals"] == 1
+    })
+    .await;
 }
 
 // ---------- transcript holes stay on the record ----------

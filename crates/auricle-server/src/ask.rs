@@ -16,8 +16,10 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
 
-use crate::api::{internal, overlay_llm_settings, AppState};
-use crate::assemble::{assemble_user_prompt, AskPromptParts, QaPair, TranscriptWindow};
+use crate::api::{internal, off_runtime, overlay_llm_settings, AppState};
+use crate::assemble::{
+    assemble_user_prompt, AskPromptParts, QaPair, TranscriptWindow, CONTEXT_IS_DATA,
+};
 use crate::engine::{unix_ms, unix_secs};
 use crate::events::WsEvent;
 
@@ -100,7 +102,18 @@ pub async fn ask(State(state): State<AppState>, Json(body): Json<AskBody>) -> Re
 
     let mut cfg = state.engine.config().clone();
     let store = state.engine.store();
-    overlay_llm_settings(&mut cfg, &store);
+    let read = {
+        let store = store.clone();
+        off_runtime(move || {
+            overlay_llm_settings(&mut cfg, &store);
+            Ok(cfg)
+        })
+        .await
+    };
+    let cfg = match read {
+        Ok(cfg) => cfg,
+        Err(e) => return internal(e.to_string()),
+    };
     // Provider precedence: request > [copilot].provider > settings/[llm].
     let provider_id = body
         .provider
@@ -170,8 +183,12 @@ pub async fn ask(State(state): State<AppState>, Json(body): Json<AskBody>) -> Re
 
     // Session metadata: explicit session id (404 when unknown), otherwise
     // whatever session is live right now, otherwise none.
+    let find = |id: String| {
+        let store = store.clone();
+        off_runtime(move || store.get_session(&id))
+    };
     let resolved_session = match &body.session_id {
-        Some(id) => match store.get_session(id) {
+        Some(id) => match find(id.clone()).await {
             Ok(Some(s)) => Some(s),
             Ok(None) => {
                 return (
@@ -183,7 +200,7 @@ pub async fn ask(State(state): State<AppState>, Json(body): Json<AskBody>) -> Re
             Err(e) => return internal(e.to_string()),
         },
         None => match state.engine.active_session() {
-            Some(id) => store.get_session(&id).ok().flatten(),
+            Some(id) => find(id).await.ok().flatten(),
             None => None,
         },
     };
@@ -205,7 +222,8 @@ pub async fn ask(State(state): State<AppState>, Json(body): Json<AskBody>) -> Re
 
     let templates_dir = state.engine.data_root().join("templates");
     let system = match auricle_llm::load_template(&templates_dir, "copilot") {
-        Ok(t) => t,
+        // Added here, so a template of the user's own gets it too.
+        Ok(t) => format!("{t}\n\n{CONTEXT_IS_DATA}"),
         Err(e) => return internal(format!("loading copilot template: {e}")),
     };
 
@@ -253,8 +271,9 @@ pub async fn ask(State(state): State<AppState>, Json(body): Json<AskBody>) -> Re
         format!("ask + {}", parts.join(" + "))
     };
     // With no meeting named or live, the lines sent can still all be one
-    // meeting's, one that stopped a few minutes ago: the row goes under it.
-    let ledger_session = resolved_session.as_ref().map(|s| s.id.clone()).or_else(|| {
+    // meeting's, one that stopped a few minutes ago: the row goes under it,
+    // and so does a retained ask, so that deleting the meeting deletes it.
+    let row_session = resolved_session.as_ref().map(|s| s.id.clone()).or_else(|| {
         let segments = transcript_segments.as_ref()?;
         let first = &segments.first()?.session;
         segments
@@ -262,15 +281,24 @@ pub async fn ask(State(state): State<AppState>, Json(body): Json<AskBody>) -> Re
             .all(|seg| &seg.session == first)
             .then(|| first.clone())
     });
-    if let Err(e) = crate::egress::record(
-        &store,
-        ledger_session.as_deref(),
-        "prompt",
-        crate::egress::llm_egress(&provider_id, &cfg),
-        &provider_id,
-        Some(user_prompt.chars().count() as i64),
-        Some(&detail),
-    ) {
+    let recorded = {
+        let (session, provider_id) = (row_session.clone(), provider_id.clone());
+        let dest = crate::egress::llm_egress(&provider_id, &cfg);
+        let size = user_prompt.chars().count() as i64;
+        off_runtime(move || {
+            crate::egress::record(
+                &store,
+                session.as_deref(),
+                "prompt",
+                dest,
+                &provider_id,
+                Some(size),
+                Some(&detail),
+            )
+        })
+        .await
+    };
+    if let Err(e) = recorded {
         return internal(e.to_string());
     }
 
@@ -307,7 +335,6 @@ pub async fn ask(State(state): State<AppState>, Json(body): Json<AskBody>) -> Re
     let ask_history = state.ask_history.clone();
     let retain = cfg.copilot.retain_context;
     let screen_json = screen.as_ref().and_then(|s| serde_json::to_string(s).ok());
-    let row_session = resolved_session.map(|s| s.id);
     tokio::spawn(async move {
         let mut answer = String::new();
         while let Some(delta) = delta_rx.recv().await {
@@ -349,14 +376,19 @@ pub async fn ask(State(state): State<AppState>, Json(body): Json<AskBody>) -> Re
                 if retain {
                     // The ONLY path that persists anything question- or
                     // screen-derived, and it is config-gated off by default.
-                    if let Err(e) = engine.store().insert_ask(
-                        row_session.as_deref(),
-                        &question,
-                        screen_json.as_deref(),
-                        &answer,
-                        &provider_id,
-                        unix_secs(),
-                    ) {
+                    let store = engine.store();
+                    let saved = off_runtime(move || {
+                        store.insert_ask(
+                            row_session.as_deref(),
+                            &question,
+                            screen_json.as_deref(),
+                            &answer,
+                            &provider_id,
+                            unix_secs(),
+                        )
+                    })
+                    .await;
+                    if let Err(e) = saved {
                         eprintln!("persisting ask: {e}");
                     }
                 }

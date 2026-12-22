@@ -33,7 +33,7 @@ use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetTopWindow, GetWindow, GetWindowLongW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, GWL_EXSTYLE, GW_HWNDNEXT,
-    WS_EX_TOOLWINDOW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 use crate::{flatten_reading_order, OcrLine, ScreenContext, ScreenReader, VisionError};
@@ -150,6 +150,7 @@ impl ScreenReader for WindowsOcrReader {
 /// is not always a user window (probe: an untitled explorer.exe shell
 /// window right after a launch), and the excluded window is skipped the
 /// same way — "active" means "what the user is looking at behind us".
+/// Always-on-top windows are passed over for that: see [`first_behind`].
 fn pick_active_window(exclude_hwnd: Option<isize>) -> Result<HWND, VisionError> {
     let eligible = |hwnd: HWND| -> bool {
         if hwnd.is_invalid() || exclude_hwnd == Some(hwnd.0 as isize) {
@@ -159,7 +160,7 @@ fn pick_active_window(exclude_hwnd: Option<isize>) -> Result<HWND, VisionError> 
             if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
                 return false;
             }
-            if (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32) & WS_EX_TOOLWINDOW.0 != 0 {
+            if ex_style(hwnd) & WS_EX_TOOLWINDOW.0 != 0 {
                 return false;
             }
             // Never capture our own windows (PHASE-9: the overlay also
@@ -182,14 +183,30 @@ fn pick_active_window(exclude_hwnd: Option<isize>) -> Result<HWND, VisionError> 
     if eligible(foreground) {
         return Ok(foreground);
     }
-    let mut cursor = unsafe { GetTopWindow(None) }.ok();
-    while let Some(hwnd) = cursor {
-        if eligible(hwnd) {
-            return Ok(hwnd);
+    let z_order = std::iter::successors(unsafe { GetTopWindow(None) }.ok(), |hwnd| {
+        unsafe { GetWindow(*hwnd, GW_HWNDNEXT) }.ok()
+    });
+    first_behind(z_order.filter(|hwnd| eligible(*hwnd)), |hwnd| {
+        ex_style(*hwnd) & WS_EX_TOPMOST.0 != 0
+    })
+    .ok_or(VisionError::NoWindow)
+}
+
+/// The first window in Z-order that is not always-on-top. Those lead the
+/// Z-order whatever the user is working in (a floating call, a pinned note,
+/// the overlay's own pill), so one is taken only when nothing else is there.
+fn first_behind<W>(
+    z_order: impl Iterator<Item = W>,
+    always_on_top: impl Fn(&W) -> bool,
+) -> Option<W> {
+    let mut on_top = None;
+    for window in z_order {
+        if !always_on_top(&window) {
+            return Some(window);
         }
-        cursor = unsafe { GetWindow(hwnd, GW_HWNDNEXT) }.ok();
+        on_top.get_or_insert(window);
     }
-    Err(VisionError::NoWindow)
+    on_top
 }
 
 /// Create the cached device + engine (first capture, or after loss).
@@ -425,6 +442,10 @@ fn init_winrt() {
     }
 }
 
+fn ex_style(hwnd: HWND) -> u32 {
+    unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 }
+}
+
 fn window_title(hwnd: HWND) -> String {
     let mut buf = [0u16; 512];
     let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
@@ -480,4 +501,32 @@ fn process_stem(hwnd: HWND) -> String {
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pick(z_order: &[(&'static str, bool)]) -> Option<&'static str> {
+        first_behind(z_order.iter(), |(_, on_top)| *on_top).map(|(name, _)| *name)
+    }
+
+    #[test]
+    fn a_floating_window_is_not_what_the_user_is_working_in() {
+        assert_eq!(
+            pick(&[
+                ("call", true),
+                ("note", true),
+                ("editor", false),
+                ("browser", false)
+            ]),
+            Some("editor")
+        );
+    }
+
+    #[test]
+    fn a_floating_window_is_read_when_it_is_all_there_is() {
+        assert_eq!(pick(&[("call", true), ("note", true)]), Some("call"));
+        assert_eq!(pick(&[]), None);
+    }
 }

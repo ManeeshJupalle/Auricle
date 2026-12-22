@@ -4,8 +4,9 @@ const KEY = 'auricle-token';
 
 /**
  * The daemon's bearer token, for a bind beyond localhost. sessionStorage and
- * never localStorage: it dies with the tab. Storage can be blocked outright,
- * which only means running tokenless.
+ * never localStorage: it stays with this tab, though the browser may leave a
+ * copy on disk after the tab closes. Storage can be blocked outright, which only
+ * means running tokenless.
  */
 export function readToken(): string | null {
   try {

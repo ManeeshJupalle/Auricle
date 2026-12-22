@@ -232,6 +232,80 @@ async fn rate_limited_stream_retries_before_any_answer_starts() {
 }
 
 #[tokio::test]
+async fn a_redirect_is_reported_and_nothing_is_sent_after_it() {
+    let elsewhere = MockServer::start().await;
+    let target = format!("{}/v1/chat/completions", elsewhere.uri());
+    for status in [302, 307, 308] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("location", format!("{target}?token=t").as_str()),
+            )
+            .mount(&server)
+            .await;
+        let provider = OpenAiChatProvider::new("openai-compat", &server.uri(), "m", None);
+
+        for err in [
+            stream_all(&provider).await.1.unwrap_err().to_string(),
+            provider.complete("s", "u").await.unwrap_err().to_string(),
+        ] {
+            assert!(err.contains(&status.to_string()), "{err}");
+            assert!(err.contains(&format!("to {target}. ")), "{err}");
+        }
+    }
+    assert!(elsewhere.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_answer_that_never_stops_is_an_error() {
+    // Many whole events, so no one of them is too long.
+    let piece = "x".repeat(64 * 1024);
+    let delta = format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{piece}\"}}}}]}}\n\n");
+    let (deltas, result) = stream_body(&delta.repeat(80)).await;
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains("ran past 4 MB"), "{err}");
+    assert_eq!(deltas.len(), 64);
+
+    // The same for an answer that comes whole, and for an error's text.
+    for (status, says) in [(200, "over 16 MB"), (400, "HTTP 400")] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(status).set_body_string(" ".repeat(17 << 20)))
+            .mount(&server)
+            .await;
+        let provider = OpenAiChatProvider::new("groq", &server.uri(), "m", None);
+        let err = provider.complete("s", "u").await.unwrap_err().to_string();
+        assert!(err.contains(says), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn a_password_in_the_base_url_is_not_in_the_error() {
+    // Bound and dropped, so nothing listens there.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let address = format!("127.0.0.1:{port}");
+    for url in [
+        format!("http://user:s3cret@{address}"),
+        // A `/` in it: this one can't be read as a URL, and the last one can,
+        // with the password in the path.
+        format!("http://user:pw/s3cret@{address}"),
+        format!("http://{address}/s3cret@{address}"),
+    ] {
+        for id in ["openai-compat", "ollama"] {
+            let provider = OpenAiChatProvider::new(id, &url, "m", None);
+            let err = provider.complete("s", "u").await.unwrap_err().to_string();
+            assert!(err.contains(&format!("http://{address}")), "{err}");
+            assert!(!err.contains("s3cret"), "{err}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn default_trait_fallback_wraps_complete() {
     // A provider that never implemented chat_stream still streams: one
     // fragment carrying the whole non-streaming answer.

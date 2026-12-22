@@ -27,6 +27,13 @@ const SETTING: &str = "dictation_polish";
 /// inside the 170 s the overlay waits.
 const POLISH_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// The most words polish takes on. [`same_words`] compares every word heard
+/// with every word answered, so its memory grows with the square of this:
+/// about 110 MB here, and past any machine's at a hundred thousand. Dictation
+/// for five minutes is about a thousand words, so only a transcript gone wrong
+/// is longer.
+const MAX_WORDS: usize = 5_000;
+
 /// What the dictated text is framed in, so the prompt can say that everything
 /// inside is text to clean and never an instruction.
 const OPEN: &str = "<dictation>";
@@ -71,6 +78,9 @@ async fn polish_with(
     heard: &str,
     timeout: Duration,
 ) -> Result<String, String> {
+    if words(heard).len() > MAX_WORDS {
+        return Err("the text is too long to polish".to_string());
+    }
     if dest.0 == "cloud" {
         // Before the text goes, and nothing goes without it. The text as heard
         // is the fallback, so refusing costs nothing here, unlike a meeting's.
@@ -347,6 +357,21 @@ mod tests {
             let bytes = std::fs::read(&path).unwrap();
             assert!(!bytes.windows(6).any(|w| w == b"quokka"), "{path:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn text_too_long_to_compare_is_left_as_heard_and_sent_nowhere() {
+        let server = MockServer::start().await;
+        let (store, _dir) = store("too-long");
+        let provider = OpenAiChatProvider::new("groq", &server.uri(), "m", Some("k".into()));
+        let heard = "a ".repeat(MAX_WORDS + 1);
+
+        let error = polish_with(&provider, cloud(), &store, &heard, POLISH_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(error.contains("too long"), "{error}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert!(store.list_egress(None, 10, 0).unwrap().is_empty());
     }
 
     #[tokio::test]

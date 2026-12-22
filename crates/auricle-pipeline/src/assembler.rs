@@ -1,5 +1,8 @@
 use auricle_core::{ChannelId, Segment, SttEvent};
 
+use crate::chunker::CUT_SEARCH_MS;
+use crate::PipelineConfig;
+
 /// How long after a loopback line a mic line may start and still be that
 /// audio coming back through the air. Never before it: loopback taps the mix
 /// ahead of the speakers, so a mic line that leads is the user, whose voice
@@ -14,6 +17,12 @@ const BLEED_MAX_LAG_MS: u64 = 500;
 const BLEED_END_SLACK_MS: u64 = 1_500;
 /// Shorter matches are too likely to be real: "yes", "sounds good to me".
 const BLEED_MIN_WORDS: usize = 5;
+/// Most words of a line that is compared. Several times what anyone says in
+/// one; comparing takes time that grows with the product of the two.
+const BLEED_MAX_WORDS: usize = 200;
+/// Loopback finals one mic line is compared with. Two or three are all that
+/// real speech starts within [`BLEED_MAX_LAG_MS`].
+const BLEED_MAX_FINALS: usize = 4;
 /// Percent of words (in order) two lines must share to count as one. Not 100
 /// because the mic hears a worse copy and transcribes it differently.
 const BLEED_MIN_SIMILARITY_PCT: usize = 80;
@@ -58,7 +67,9 @@ pub enum PipelineEvent {
 ///   start just after the loopback line, end near it, and share nearly all
 ///   its words, over a minimum word count. The channels finish in either
 ///   order, so a mic final that gets here first is matched against the
-///   latest loopback partial instead. Drops are counted in
+///   latest loopback partial instead. A quick answer lands in the same mic
+///   final as the question it follows, so words after a repeated loopback
+///   final are kept. Drops are counted in
 ///   [`bleed_finals`](Self::bleed_finals), and
 ///   [`set_drop_mic_bleed`](Self::set_drop_mic_bleed) turns this off.
 ///
@@ -70,6 +81,10 @@ pub enum PipelineEvent {
 ///   are compared one to one; a line after loopback was silent, because that
 ///   span has no pre-roll, which puts the mic's start ahead of it; and
 ///   languages written without spaces, which never reach the word minimum.
+///
+///   Lost with the bleed: a short answer in a mic final matched against a
+///   partial, or against a final long enough to have been cut mid-speech,
+///   whose missing words can't be told from an answer.
 pub struct Assembler {
     session_id: String,
     finals: Vec<TranscriptEvent>,
@@ -99,7 +114,7 @@ impl Assembler {
         self.drop_mic_bleed = drop;
     }
 
-    /// Mic finals dropped as bleed so far.
+    /// Mic finals dropped as bleed so far, whole or up to the user's answer.
     pub fn bleed_finals(&self) -> u64 {
         self.bleed_finals
     }
@@ -158,13 +173,16 @@ impl Assembler {
                     self.loopback_partial = None;
                 }
                 // The far side heard through the speakers.
-                let bleed = self.drop_mic_bleed
-                    && seg.channel == ChannelId::Mic
-                    && !text.is_empty()
-                    && self.is_bleed(seg.t_start_ms, seg.t_end_ms, &text);
-                self.bleed_finals += bleed as u64;
+                let past_bleed =
+                    if self.drop_mic_bleed && seg.channel == ChannelId::Mic && !text.is_empty() {
+                        self.past_bleed(seg.t_start_ms, seg.t_end_ms, &text)
+                    } else {
+                        None
+                    };
+                self.bleed_finals += past_bleed.is_some() as u64;
+                let (t_start_ms, text) = past_bleed.unwrap_or((seg.t_start_ms, text));
                 // Or nothing left after trimming the previous final.
-                if bleed || text.is_empty() {
+                if text.is_empty() {
                     None
                 } else {
                     let ev = TranscriptEvent {
@@ -172,7 +190,7 @@ impl Assembler {
                         channel: seg.channel,
                         speaker: Self::speaker_for(seg.channel).to_string(),
                         is_final: true,
-                        t_start_ms: seg.t_start_ms,
+                        t_start_ms,
                         t_end_ms: seg.t_end_ms,
                         text,
                     };
@@ -191,14 +209,15 @@ impl Assembler {
         &self.finals
     }
 
-    /// Whether a mic final is loopback speech picked up off the speakers.
-    /// Finals must match in full. A partial trails its audio, so only the
-    /// words it has so far can count, and the mic final may run on past it
-    /// only as far as that lag explains.
-    fn is_bleed(&self, t_start_ms: u64, t_end_ms: u64, text: &str) -> bool {
+    /// For a mic final that is loopback speech picked up off the speakers:
+    /// when that speech ends, and what the user says after it, often nothing.
+    /// None when it isn't bleed. Finals must match in full. A partial trails
+    /// its audio, so only the words it has so far can count, and the mic final
+    /// may run on past it only as far as that lag explains.
+    fn past_bleed(&self, t_start_ms: u64, t_end_ms: u64, text: &str) -> Option<(u64, String)> {
         let mic = words(text);
-        if mic.len() < BLEED_MIN_WORDS {
-            return false;
+        if !(BLEED_MIN_WORDS..=BLEED_MAX_WORDS).contains(&mic.len()) {
+            return None;
         }
         let aligned = |start: u64, end: u64| {
             (start..=start + BLEED_MAX_LAG_MS).contains(&t_start_ms)
@@ -208,23 +227,46 @@ impl Assembler {
         let first = self
             .finals
             .partition_point(|f| f.t_start_ms + BLEED_MAX_LAG_MS < t_start_ms);
-        let matches_final = self.finals[first..]
+        let past_final = self.finals[first..]
             .iter()
             .take_while(|f| f.t_start_ms <= t_start_ms)
             .filter(|f| f.channel == ChannelId::Loopback && aligned(f.t_start_ms, f.t_end_ms))
-            .any(|f| {
+            .take(BLEED_MAX_FINALS)
+            .find_map(|f| {
                 let theirs = words(&f.text);
-                is_similar(common_words(&mic, &theirs), mic.len().max(theirs.len()))
+                if theirs.len() > BLEED_MAX_WORDS {
+                    return None;
+                }
+                let (common, mic_used, theirs_used) = common_words(&mic, &theirs);
+                if !is_similar(common, mic.len().max(theirs.len())) {
+                    return None;
+                }
+                // An answer adds words, where a last word misheard only
+                // replaces one, and it adds time, where one misheard as two
+                // doesn't. It also follows a pause. The chunker cuts long
+                // speech at a different word on each channel, so what this line
+                // has past a cut in theirs is more of their speech.
+                let shortest_cut = PipelineConfig::default().max_chunk_ms - CUT_SEARCH_MS;
+                let answered = mic.len() - mic_used > theirs.len() - theirs_used
+                    && t_end_ms + f.t_start_ms > t_start_ms + f.t_end_ms
+                    && f.t_end_ms < f.t_start_ms + shortest_cut;
+                let answer = if answered {
+                    after_words(text, mic_used)
+                } else {
+                    String::new()
+                };
+                Some((f.t_end_ms, answer))
             });
 
-        matches_final
-            || self.loopback_partial.as_ref().is_some_and(|p| {
-                let theirs = words(&p.text);
-                aligned(p.t_start_ms, p.t_end_ms)
-                    && theirs.len() >= BLEED_MIN_WORDS
-                    && mic.len() * 100 <= theirs.len() * BLEED_MAX_PARTIAL_OVERRUN_PCT
-                    && is_similar(common_words(&mic, &theirs), theirs.len())
-            })
+        past_final.or_else(|| {
+            let p = self.loopback_partial.as_ref()?;
+            let theirs = words(&p.text);
+            let bleed = aligned(p.t_start_ms, p.t_end_ms)
+                && (BLEED_MIN_WORDS..=BLEED_MAX_WORDS).contains(&theirs.len())
+                && mic.len() * 100 <= theirs.len() * BLEED_MAX_PARTIAL_OVERRUN_PCT
+                && is_similar(common_words(&mic, &theirs).0, theirs.len());
+            bleed.then(|| (t_end_ms, String::new()))
+        })
     }
 
     fn channel_state(&self, channel: ChannelId) -> &(ChannelId, u64, String) {
@@ -249,16 +291,15 @@ impl Assembler {
 fn trim_overlap(prev: &str, next: &str) -> String {
     let prev_words: Vec<&str> = prev.split_whitespace().collect();
     let next_words: Vec<&str> = next.split_whitespace().collect();
-    let max_k = prev_words.len().min(next_words.len());
+    let normalized = |words: &[&str]| words.iter().map(|w| normalize(w)).collect::<Vec<_>>();
 
-    for k in (1..=max_k).rev() {
-        let matches = prev_words[prev_words.len() - k..]
-            .iter()
-            .zip(&next_words[..k])
-            .all(|(a, b)| normalize(a) == normalize(b));
-        if matches {
-            return next_words[k..].join(" ");
-        }
+    let k = longest_overlap(
+        &normalized(&prev_words),
+        &normalized(&next_words),
+        |a, b| a == b,
+    );
+    if k > 0 {
+        return next_words[k..].join(" ");
     }
     if let (Some(tail), Some(head)) = (prev_words.last(), next_words.first()) {
         if let Some(cut) = unspaced_overlap(tail, head) {
@@ -271,6 +312,28 @@ fn trim_overlap(prev: &str, next: &str) -> String {
         }
     }
     next_words.join(" ")
+}
+
+/// How many items at the end of `prev` also start `next`, at most. This is
+/// Knuth-Morris-Pratt matching, because trying each length in turn takes time
+/// that grows with the square of the text, minutes for a long enough one.
+fn longest_overlap<T>(prev: &[T], next: &[T], same: impl Fn(&T, &T) -> bool) -> usize {
+    if next.is_empty() {
+        return 0;
+    }
+    // With `k` items of `next` matched, how many are after one more. `shorter`
+    // has, for each length, the next longest run that ends in the same items.
+    let advance = |shorter: &[usize], mut k: usize, item: &T| {
+        while k > 0 && (k == next.len() || !same(&next[k], item)) {
+            k = shorter[k - 1];
+        }
+        k + same(&next[k], item) as usize
+    };
+    let mut shorter = vec![0; next.len()];
+    for i in 1..next.len() {
+        shorter[i] = advance(&shorter, shorter[i - 1], &next[i]);
+    }
+    prev.iter().fold(0, |k, item| advance(&shorter, k, item))
 }
 
 /// Fewest characters taken for an overlap: one alike could be chance.
@@ -297,16 +360,11 @@ fn unspaced_overlap(tail: &str, head: &str) -> Option<usize> {
         .filter(|(_, c)| counts(c))
         .map(|(i, c)| (c, i + c.len_utf8()))
         .collect();
-    let same = |a: char, b: char| a.to_lowercase().eq(b.to_lowercase());
-    (MIN_UNSPACED_OVERLAP..=tail.len().min(head.len()))
-        .rev()
-        .find(|&k| {
-            tail[tail.len() - k..]
-                .iter()
-                .zip(&head[..k])
-                .all(|(&a, &(b, _))| same(a, b))
-        })
-        .map(|k| head[k - 1].1)
+    let letters: Vec<char> = head.iter().map(|(c, _)| *c).collect();
+    let k = longest_overlap(&tail, &letters, |a, b| {
+        a.to_lowercase().eq(b.to_lowercase())
+    });
+    (k >= MIN_UNSPACED_OVERLAP).then(|| head[k - 1].1)
 }
 
 /// Scripts written without spaces between words: Han, kana, Thai, Lao,
@@ -336,15 +394,29 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The rest of `text` after its first `n` words, counted as [`words`] does.
+fn after_words(text: &str, n: usize) -> String {
+    let mut seen = 0;
+    text.split_whitespace()
+        .skip_while(|word| {
+            let skip = seen < n;
+            seen += !normalize(word).is_empty() as usize;
+            skip
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn is_similar(common: usize, total: usize) -> bool {
     common * 100 >= total * BLEED_MIN_SIMILARITY_PCT
 }
 
 /// Length of the longest common subsequence of two word lists: the words
-/// they share, in order.
-fn common_words(a: &[String], b: &[String]) -> usize {
+/// they share, in order. With it, how many words of each it takes to get there.
+fn common_words(a: &[String], b: &[String]) -> (usize, usize, usize) {
     let mut row = vec![0; b.len() + 1];
-    for x in a {
+    let mut longest = (0, 0, 0);
+    for (i, x) in a.iter().enumerate() {
         let mut diagonal = 0;
         for (j, y) in b.iter().enumerate() {
             let above = row[j + 1];
@@ -355,8 +427,12 @@ fn common_words(a: &[String], b: &[String]) -> usize {
             };
             diagonal = above;
         }
+        let common = row[b.len()];
+        if common > longest.0 {
+            longest = (common, i + 1, row.partition_point(|n| *n < common));
+        }
     }
-    row[b.len()]
+    longest
 }
 
 #[cfg(test)]
@@ -557,6 +633,154 @@ mod tests {
         let ev = a.ingest(final_seg(ChannelId::Loopback, 10_000, 13_500, SENTENCE));
         assert!(ev.is_some(), "loopback lines are never dropped");
         assert_eq!(speakers(&a), ["Them", "You"]);
+    }
+
+    const QUESTION: &str = "so you are fine with us keeping the whole deposit";
+
+    /// The line kept of a mic final said over `QUESTION`, heard from 10.0 s to
+    /// 13.5 s on loopback and from 10.15 s on the mic.
+    fn kept_after_the_question(mic_end: u64, text: &str) -> Option<TranscriptEvent> {
+        let mut a = Assembler::new("s");
+        a.ingest(final_seg(ChannelId::Loopback, 10_000, 13_500, QUESTION));
+        let ev = a.ingest(final_seg(ChannelId::Mic, 10_150, mic_end, text));
+        assert_eq!(a.bleed_finals(), 1, "the question is bleed either way");
+        match ev {
+            Some(PipelineEvent::Transcript(t)) => Some(t),
+            Some(other) => panic!("{other:?}"),
+            None => None,
+        }
+    }
+
+    #[test]
+    fn an_answer_on_the_end_of_their_question_is_kept_without_the_question() {
+        for answer in ["No.", "No, never.", "- no"] {
+            let heard = format!("So you are fine with us keeping the whole deposit? {answer}");
+            let kept = kept_after_the_question(14_100, &heard).expect("the answer was lost");
+            assert_eq!(kept.text, answer);
+            assert_eq!(kept.speaker, "You");
+            assert_eq!((kept.t_start_ms, kept.t_end_ms), (13_500, 14_100));
+        }
+    }
+
+    #[test]
+    fn an_answer_that_repeats_their_last_word_is_kept() {
+        let heard = format!("{QUESTION} deposit");
+        let kept = kept_after_the_question(14_100, &heard).expect("the answer was lost");
+        assert_eq!(kept.text, "deposit");
+    }
+
+    #[test]
+    fn an_answer_after_a_misheard_last_word_is_kept() {
+        let heard = "so you are fine with us keeping the whole posit no";
+        let kept = kept_after_the_question(14_100, heard).expect("the answer was lost");
+        assert!(kept.text.ends_with("no"), "{}", kept.text);
+    }
+
+    #[test]
+    fn a_misheard_last_word_is_not_an_answer() {
+        let heard = "so you are fine with us keeping the whole posit";
+        assert_eq!(kept_after_the_question(13_900, heard), None);
+    }
+
+    #[test]
+    fn a_word_misheard_as_two_is_not_an_answer() {
+        let heard = "so you are fine with us keeping the whole the posit";
+        assert_eq!(kept_after_the_question(13_650, heard), None);
+    }
+
+    /// Long speech is cut every few seconds, and the two channels rarely cut
+    /// at the same word.
+    #[test]
+    fn a_later_cut_in_their_speech_is_not_an_answer() {
+        let theirs =
+            "the growth comes from the accounts we already have and that means the support";
+        for (cut, more) in [(8_460, ""), (8_640, " team"), (9_312, " team has")] {
+            let mut a = Assembler::new("s");
+            a.ingest(final_seg(ChannelId::Loopback, 4_460, 8_460, theirs));
+            let heard = format!("{theirs}{more}");
+            let ev = a.ingest(final_seg(ChannelId::Mic, 4_588, cut + 128, &heard));
+            assert!(ev.is_none(), "{ev:?}");
+        }
+    }
+
+    /// Pins the known gap: a partial has yet to say how their line ends.
+    #[test]
+    fn an_answer_matched_against_a_partial_goes_with_the_question() {
+        let mut a = Assembler::new("s");
+        a.ingest(partial_seg(ChannelId::Loopback, 10_000, 13_000, QUESTION));
+        let ev = a.ingest(final_seg(
+            ChannelId::Mic,
+            10_150,
+            14_100,
+            &format!("{QUESTION} no"),
+        ));
+        assert!(ev.is_none(), "{ev:?}");
+    }
+
+    #[test]
+    fn the_overlap_is_the_longest_run_that_ends_one_and_starts_the_other() {
+        // Every pair of lists of up to five items from two, against trying
+        // each length in turn.
+        let lists: Vec<Vec<u32>> = (0..=5u32)
+            .flat_map(|len| {
+                (0..1 << len).map(move |bits| (0..len).map(|i| bits >> i & 1).collect())
+            })
+            .collect();
+        for prev in &lists {
+            for next in &lists {
+                let longest = (0..=prev.len().min(next.len()))
+                    .rev()
+                    .find(|&k| prev[prev.len() - k..] == next[..k])
+                    .unwrap();
+                let got = longest_overlap(prev, next, |a, b| a == b);
+                assert_eq!(got, longest, "{prev:?} {next:?}");
+            }
+        }
+    }
+
+    /// Texts that almost overlap at every length, which took minutes at this
+    /// size when each length was tried.
+    #[test]
+    fn long_text_is_trimmed_in_time() {
+        let started = std::time::Instant::now();
+        let n = 30_000;
+        let (prev, next) = ("a ".repeat(n) + "c", "a ".repeat(n));
+        assert_eq!(trim_overlap(&prev, &next), next.trim_end());
+        let (prev, next) = ("会".repeat(n) + "完", "会".repeat(n));
+        assert_eq!(trim_overlap(&prev, &next), next);
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+    }
+
+    /// A streaming provider may send any number of finals for one moment, and
+    /// every mic line was compared with every one.
+    #[test]
+    fn many_lines_at_one_moment_are_checked_in_time() {
+        let started = std::time::Instant::now();
+        let mut a = Assembler::new("s");
+        // No word twice across lines, or overlap trimming takes them out.
+        for (channel, lines) in [(ChannelId::Loopback, 1_000), (ChannelId::Mic, 10)] {
+            for i in 0..lines {
+                let text = format!("{channel}{i} ").repeat(BLEED_MAX_WORDS);
+                assert!(a.ingest(final_seg(channel, 0, 5_000, &text)).is_some());
+            }
+        }
+        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_line_longer_than_anyone_says_is_not_compared() {
+        let line = |n: usize| (0..n).map(|i| format!("w{i} ")).collect::<String>();
+        let most = BLEED_MAX_WORDS;
+        for (theirs, mic, kept) in [
+            (most, most, false),
+            (most, most + 1, true),
+            (most + 1, most, true),
+        ] {
+            let mut a = Assembler::new("s");
+            a.ingest(final_seg(ChannelId::Loopback, 0, 5_000, &line(theirs)));
+            let ev = a.ingest(final_seg(ChannelId::Mic, 100, 5_100, &line(mic)));
+            assert_eq!(ev.is_some(), kept, "{theirs} {mic}");
+        }
     }
 
     #[test]

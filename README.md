@@ -139,12 +139,13 @@ meeting, no transcript line, no audio file.
 
 ### A ledger of everything that left your machine
 
-<img src=".github/assets/privacy.webp" width="900" alt="Auricle's Privacy page: a headline saying what left the machine and where, then every ledger row marked as stayed here, read by a local agent, or sent off the machine">
+<img src=".github/assets/privacy.webp" width="900" alt="Auricle's Privacy page: a headline saying what left the machine and where, then every ledger row marked as stayed here, read by an agent, or sent off the machine">
 
 The Privacy page lists every audio stream, prompt, summary, and auto-title the
 daemon sent to a cloud provider, with where it went and roughly how big it was,
-never what it said, and every read by a local agent over MCP. Work done locally
-is listed too, so a quiet ledger is never a gap.
+never what it said, and every read by an agent over MCP. Work done locally is
+listed too, except dictation and its polish, which are listed only when they go
+to a cloud provider.
 
 ### An engine you can script, and agents can read
 
@@ -156,6 +157,10 @@ you're in:
 ```
 claude mcp add --transport http auricle http://127.0.0.1:4820/mcp
 ```
+
+Don't do this on a PC where other people have accounts too: a program one of
+them runs can answer at that address in Auricle's place, and what it says goes
+to your agent. When you stop using it, run `claude mcp remove auricle`.
 
 <details>
 <summary>Light, dark, and narrow windows</summary>
@@ -217,11 +222,16 @@ way; a Free plan can't.
 > may block the installer outright: there is no **Run anyway**, and no way to
 > allow a single app
 > ([Microsoft's FAQ](https://support.microsoft.com/en-us/windows/security/threat-malware-protection/smart-app-control-frequently-asked-questions)).
+> For releases after v0.5.9, you can check that our release workflow built the
+> installer before you run it
+> ([one command](RELEASING.md#checking-a-download)). On a PC you share, keep the
+> default install folder: other accounts may be able to change the program in
+> another one.
 
 **Just the engine:**
 
 ```
-cargo install auricle-cli    # or build from source: BUILDING.md
+cargo install auricle-cli --locked   # or build from source: BUILDING.md
 auricle devices              # your microphones and loopback outputs
 auricle serve                # daemon + web dashboard on http://127.0.0.1:4820
 
@@ -231,13 +241,18 @@ auricle peek                 # OCR the window you're looking at (local, on deman
 auricle export <id> --md --out notes.md   # a meeting as Markdown, UTF-8
 ```
 
+crates.io can be a few releases behind the installer.
+
 Cloud providers are opt-in through environment variables: `DEEPGRAM_API_KEY`
 (streaming STT, the low-latency option), `GROQ_API_KEY` (batch Whisper STT,
 and LLM answers and summaries), or any OpenAI-compatible endpoint through
 config. Keys can also go in Windows Credential Manager through
 `PUT /api/v1/secrets/{provider}`; the environment wins, then the credential
-store, so no key is kept in a config file. Local Whisper models download on
-first use, SHA-256 verified.
+store, so no key is kept in a config file. An endpoint's `base_url` has to be
+its final address, as redirects aren't followed. A plain `http://` one on
+another machine works, with a warning: what goes there, your key included,
+travels unencrypted. Local Whisper models download on first use, SHA-256
+verified.
 
 <details>
 <summary>The app in more detail: hotkeys, the tray, restarts, and updates</summary>
@@ -261,8 +276,21 @@ first use, SHA-256 verified.
   recordings** on, the audio goes on recording until you stop, and
   **Transcribe again** on that meeting fills in what was missed; without it,
   the recording ends.
+- If lines of the transcript can't be saved, on a full disk say, the app and
+  the meeting's page say how many. The engine keeps them in memory and keeps
+  trying, also after the stop; lines still unsaved when it closes are lost.
 - Quitting during the app's own recording takes a second Quit within 10
-  seconds, which stops it; a recording it doesn't own keeps running.
+  seconds, which stops it; a recording it doesn't own keeps running. If the
+  app's engine isn't answering, it may still be recording, so Quit warns you
+  first, and a second one leaves it running. Quitting ends a dictation; if the
+  engine doesn't respond within 2 seconds, the microphone can stay on until the
+  5-minute limit.
+- A mistake in `overlay.toml` is reported at launch, with its line. Until you
+  fix it, your hotkeys and other settings in the file aren't used. The two tray
+  switches kept there still are, unless the file can't be read at all. A fix
+  takes effect after **Quit overlay** in the tray and a new start.
+- If a program of another Windows account is on the engine's port, their own
+  Auricle for one, the app says so and won't use it.
 - The app checks for updates on launch and from the tray; every update is
   signature-verified before it installs ([RELEASING.md](RELEASING.md)).
 - Tray → **Start with Windows** (off by default) starts the app in the tray
@@ -287,7 +315,16 @@ first use, SHA-256 verified.
 - Your clipboard is put back once the target app has actually read the text;
   if it never does, the text stays on your clipboard and the pill says so. If
   another program holds the clipboard, or something else is copied before the
-  paste is read, the paste fails, and the pill says that too. `Esc` cancels.
+  paste is read, the paste fails, and the pill says that too. `Esc` cancels,
+  also while the pill says Transcribing.
+- Dictation types everything your microphone hears. On speakers, that includes
+  a call or a video that is playing, so pause it or use headphones.
+- The text goes in as one line: line breaks and tabs become spaces, and so do
+  six symbols that an old console program can take for keys (♪ ◙ ☼ ¤ ← ♣).
+- Auricle checks that you're still in the window you started in, not which tab,
+  chat or field. Browsers and Electron apps draw those inside one window, so if
+  you switch between them while the text is on its way, it goes into the new
+  one.
 - Tray → **Copy last dictation** puts your last dictated text back on the
   clipboard, for a paste that failed or text copied over since. It is held in
   memory only, until your next dictation or until the app quits.
@@ -302,8 +339,8 @@ first use, SHA-256 verified.
   before the paste. If it fails, takes over 8 seconds, or changes what you said
   instead of tidying it (answers a question you dictated, summarizes, adds
   words), the text goes in as heard.
-- When words may be missing (transcription hit an error or fell behind), the
-  engine's reply says so.
+- When words may be missing (transcription hit an error or fell behind, or the
+  microphone was lost), the engine's reply says so.
 
 </details>
 
@@ -339,32 +376,42 @@ privacy-default rules come from the architecture doc.
   pill and the offer to record a call from captures only: anyone looking at
   your screen still sees them, and other software can tell a window is
   excluded. The dashboard is not hidden.
-- **No continuous surveillance.** The screen is captured only on an explicit
-  hotkey press. No background screenshot loop, no keylogging. **Offer to
-  record calls** is the one thing that watches, and it is on until you untick
-  it in the tray: every two seconds the app asks Windows which programs have
-  a microphone stream running, and checks the names against its list of call
-  apps. It opens no device and hears nothing, it keeps no record of what it
-  saw, nothing it sees leaves the app, and unticked it doesn't run.
+- **No continuous surveillance.** The screen is read when you send an ask
+  (quick assist, or Enter in the card) with the card's screen button on, which
+  it is at every launch. It is also read when you or another program on this PC
+  runs `auricle peek`, or calls `/peek` or `/ask` in the API. Never in the
+  background: no screenshot loop, no keylogging. **Offer to record calls** is
+  the one thing that watches, and it is on until you untick it in the tray:
+  every two seconds the app asks Windows which programs have a microphone
+  stream running, and checks the names against its list of call apps. It opens
+  no device and hears nothing, it keeps no record of what it saw, nothing it
+  sees leaves the app, and unticked it doesn't run.
 - **Privacy defaults.** OCR text and questions are processed in memory; nothing
   screen-derived is stored unless `copilot.retain_context = true`. Fully-local
   operation (Windows OCR + Ollama) is the default configuration.
 - **Verifiable, not just promised.** The egress ledger records every time the
   daemon sent user data to a cloud provider (session audio, dictation audio,
   dictation polish, prompt, summary, or auto-title) with the destination and,
-  for text, the rough size, and records local-only actions too. Nothing goes to
-  a cloud provider without its row: if the ledger can't be written, the send is
-  refused. Metadata only; contents are never logged. See the **Privacy** page
-  or `GET /api/v1/egress`.
-  It covers the daemon only: `auricle record` with a cloud provider writes no
-  ledger rows.
+  for text, the rough size, and records local work too, except dictation and
+  its polish. Nothing goes to a cloud provider without its row: if the ledger
+  can't be written, the send is refused. Metadata only; contents are never
+  logged. See the **Privacy** page or `GET /api/v1/egress`. An Ollama model with
+  `cloud` in its tag runs on Ollama's servers, so it is recorded as cloud. The
+  ledger covers the daemon only: `auricle record` with a cloud provider writes
+  no rows.
 - **MCP agents only get what you open.** The MCP server is off until you turn it
   on, read-only when on, and every read lands on the ledger under its own
   `AGENT` badge, never counted as "stayed local", because where an agent
   forwards what it read is not something Auricle can see. That toggle governs
-  MCP, not local access in general: other processes running as you can reach
-  the REST API on loopback with no token, and those reads are not on the
-  ledger. See the [trust model](docs/API.md#trust-model).
+  MCP, not local access in general.
+- **Any program on this PC can use the API, other people's included.** The
+  REST API takes no token on loopback and doesn't look at who is asking. So
+  programs running as you, and those of any other Windows account signed in on
+  the same PC, can read your meetings, record, read the screen, and change
+  settings, and what they read is not on the ledger. On a PC you share, your
+  Windows account doesn't keep your meetings private while the engine runs, and
+  it goes on running after you quit the app. See the
+  [trust model](docs/API.md#trust-model).
 - **Dictation keeps nothing.** It uses its own `dictation_provider` setting,
   `whisper-local` unless you pick another, so a cloud setup for meetings never
   makes dictation cloud. The text goes back to whoever stopped the dictation and
@@ -372,22 +419,30 @@ privacy-default rules come from the architecture doc.
   MCP agent can read. `/ws/live` clients see that a dictation is running and when
   each part is transcribed, but none of its words. A start whose caller
   disconnects before the mic opens never opens it, a cancel sends nothing more
-  to a cloud provider, and a dictation stops itself after 5 minutes. The paste
-  goes through the clipboard, marked so Windows keeps it out of clipboard
-  history (Win+V) and cloud clipboard sync. Polish is off by default; turned on
-  with a cloud LLM, the text is sent there, with a ledger row first.
+  to a cloud provider, also once you've let go of the keys, and a dictation stops
+  itself after 5 minutes. The paste goes through the clipboard, marked so Windows
+  keeps it out of clipboard history (Win+V) and cloud clipboard sync. Polish is
+  off by default; turned on with a cloud LLM, the text is sent there, with a
+  ledger row first.
 - **Your ChatGPT plan, without your password.** **Continue with ChatGPT** uses
   OpenAI's [Sign in with ChatGPT](https://developers.openai.com/siwc) for
   open-source apps: you approve Auricle on OpenAI's own page, in your browser,
   and Auricle never sees your password. It keeps the sign-in (a refresh token,
-  the account's email, and the IDs OpenAI issued this install) in Windows
-  Credential Manager, and the hour-long access token in memory only. Requests go
-  to `api.openai.com` with `store: false`, each with its ledger row, and count
-  against your plan's usage, which you can see and cap at
+  the account's email, the client ID OpenAI issued, and a random install ID
+  Auricle makes) in Windows Credential Manager, and the hour-long access token
+  in memory only. Requests go to `api.openai.com` with `store: false`, each with
+  its ledger row, and count against your plan's usage, which you can see and cap
+  at
   [chatgpt.com/settings/usage](https://chatgpt.com/settings/usage). OpenAI's
   pages for this route don't say how long OpenAI keeps the requests or whether
   it trains on them, so read its terms before sending it a meeting. **Sign
-  out** asks OpenAI to end the sign-in and clears it here.
+  out** asks OpenAI to end the sign-in and clears it here, all but the install
+  ID, which goes to OpenAI again if you sign in again.
+- **Deepgram may keep some of your audio.** It stores part of what it is sent to
+  improve its models unless a request opts out
+  ([its page on this](https://developers.deepgram.com/docs/the-deepgram-model-improvement-partnership-program)),
+  and Auricle's requests don't opt out. Check your account's terms before using
+  it for a confidential call.
 - **You decide how long it stays.** Settings → Your data can delete meetings
   after N days, with their transcripts, summaries, and audio, and kept asks
   made between meetings after the same N days. Off by default,
@@ -408,12 +463,17 @@ privacy-default rules come from the architecture doc.
   code. It
   works on text, so a cloud STT provider still receives the raw audio, and
   retained WAVs are not redacted. A value split across two chunks can't match,
-  it applies to sessions started after you turn it on, and screen OCR and typed
-  questions are not covered.
-- **Diagnostics stay local.** Crashes are written to a local file, with no
-  telemetry. The **About** tab's "Copy diagnostics" button bundles the version
-  and recent crash traces (no user content) for you to attach to an issue, if
-  you choose.
+  it applies to sessions started after you turn it on, and screen OCR, typed
+  questions, and dictation are not covered, dictated text sent to a cloud LLM
+  for polish included.
+- **Auricle sends no crash reports, but Windows may.** Auricle writes its own
+  crashes to a local file, with no telemetry. Windows, and the WebView2 runtime
+  that draws the app's windows, may send Microsoft their own reports of a crash,
+  which can hold some of what was in memory. That depends on **Diagnostics &
+  feedback** in Windows Settings. The **About** tab's "Copy diagnostics" button
+  bundles the version and recent crash traces for you to attach to an issue, if
+  you choose. Auricle puts no transcript, prompt, or audio in them, but a crash
+  message can quote a short piece of the text it failed on, so read them first.
 
 ## Under the hood
 
@@ -457,7 +517,8 @@ Attendee's (API-first, swappable STT) and ships them as one lightweight daemon.
 - Two-channel speaker labels come free from the capture topology.
 - A capture device that fails mid-session is reported within about a second,
   on the WebSocket, as a banner in the dashboard, and by the app. The session
-  keeps running on the other channel; the lost device is not reopened.
+  keeps running on the other channel; the lost device is not reopened. The
+  saved meeting goes on saying which side may be missing, and from when.
 - A chosen device that isn't there when a recording starts, say a headset
   left in a bag, is replaced by the system default, and a side with no device
   at all is left out: a desktop with no mic still records the call. Either
@@ -477,7 +538,8 @@ Attendee's (API-first, swappable STT) and ships them as one lightweight daemon.
   under live load never fills. The new lines are held in memory and replace
   the old ones in one database transaction, and only if every piece came
   back: a stop, one failed piece, or silence where there were lines leaves the
-  old transcript as it was. Starting a recording or a dictation stops a run,
+  old transcript as it was. So does saved audio that covers only part of the
+  meeting. Starting a recording or a dictation stops a run,
   so neither waits for it. Summaries and the title are not rewritten, and
   Deepgram, which only follows live speech, can't be picked.
 - With Deepgram, a short line's final can land 1.5 s or more after the speech
@@ -491,13 +553,16 @@ Attendee's (API-first, swappable STT) and ships them as one lightweight daemon.
   one gets 10 minutes.
 - The daemon defends its localhost boundary: browser requests are same-origin
   enforced (WebSocket handshakes bypass CORS, so this is what stops a foreign
-  page reading your live transcript) and tokenless loopback binds reject
-  non-localhost `Host` headers (DNS rebinding). Bearer tokens are compared in
+  page reading your live transcript), requests a browser marks as another
+  site's are refused, and tokenless loopback binds reject
+  non-localhost `Host` headers (DNS rebinding). Browsers are told to cache none
+  of its responses. Bearer tokens are compared in
   constant time, and retained-audio serving is path-contained under the
   engine's sessions directory (defense in depth against database tampering).
-- The overlay ships a strict webview CSP, and its engine attach validates the
-  health payload shape before routing asks, so a stray process squatting the
-  port is never mistaken for the engine.
+- The overlay ships a strict webview CSP. Before it uses the engine's port it
+  checks that the program there runs as your Windows account and answers as the
+  engine does, so a stray process on the port isn't taken for the engine. What
+  that leaves open is in the [trust model](docs/API.md#trust-model).
 
 </details>
 
@@ -610,7 +675,10 @@ A Deepgram final after a pause can take longer than this median: see
   `small` model or a cloud provider.
 - **Mic-bleed suppression catches some bleed, not all of it.** On laptop
   speakers the mic hears the far side, so a mic line that repeats a "Them" line
-  is dropped and counted in `meta.dropped.bleed_finals`. It only drops a line
+  is dropped and counted in `meta.dropped.bleed_finals`. What you say right
+  after their words is kept, but a short answer can still go with them when it
+  arrives before their line is final, or follows a line of 4 seconds or more. It
+  only drops a line
   that starts 0 to 500 ms after the matching loopback line, so some bleed still
   comes through as a "You" duplicate: chunks of long speech, whose cuts differ
   per channel; the first lines after loopback silence; a short line (under five
@@ -634,6 +702,10 @@ A Deepgram final after a pause can take longer than this median: see
   article text, honest-but-imperfect on dense small fonts (`auricle` can
   come back as `auride` in a file tree).
 - One recording session at a time, by design.
+- **Auricle doesn't notice the PC going to sleep.** A meeting left running when
+  you close the lid is still running when you open it. It may start listening
+  again at once, or say it is recording and hear nothing, so stop it before you
+  close the lid.
 - **Deepgram needs a direct connection.** Behind a proxy, the overlay, a local
   Ollama, cloud LLMs, and Groq's or an OpenAI-compatible speech API all work,
   but Deepgram's streaming connection doesn't go through a proxy.
@@ -699,7 +771,18 @@ anything of yours but the sign-in.
 
 **Where is my data?** Under `%LOCALAPPDATA%\auricle`: the SQLite database,
 retained audio if you turned it on, backups, the config files, and the
-engine's log.
+engine's log. API keys and the ChatGPT sign-in are in Windows Credential
+Manager, in entries whose names end in `.auricle`. On a work account with a
+roaming profile, Windows may copy those entries to the other PCs you sign in
+to.
+
+**What does uninstalling leave behind?** Your data, keys, and ChatGPT sign-in
+all stay. To remove them, first press **Sign out** for ChatGPT and **Remove**
+beside each key in **Settings**, while the app still runs. Then uninstall, and
+delete `%LOCALAPPDATA%\auricle` and `%LOCALAPPDATA%\com.auricle.copilot` (the
+app windows' own browser data). Last, delete any entry still ending in
+`.auricle` in Credential Manager. If you ever signed in with ChatGPT there is
+one, holding only the install ID.
 
 **Mac or Linux?** Not yet. Capture comes first, but the OCR reader, the CLI,
 the data paths, and the credential store are Windows-bound too.

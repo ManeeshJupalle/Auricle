@@ -220,8 +220,18 @@ async fn fetch_into_part(client: &Client, info: &ModelInfo, part: &Path, have: u
         .await
         .map_err(|e| Error::Model(format!("download interrupted: {}", http_error(&e))))?
     {
-        file.write_all(&chunk)?;
         received += chunk.len() as u64;
+        // Never this model, and a body with no end would fill the disk before
+        // its checksum could say so.
+        if received > info.size_bytes {
+            drop(file);
+            let _ = std::fs::remove_file(part);
+            return Err(Error::Model(format!(
+                "download of {} stopped: the server sent more than its {} bytes",
+                info.file_name, info.size_bytes
+            )));
+        }
+        file.write_all(&chunk)?;
         if received >= next_report {
             eprintln!(
                 "  {:>3.0}% ({:.0}/{:.0} MB)",
@@ -378,6 +388,31 @@ mod tests {
             !dir.join("ggml-test.bin.part").exists(),
             "the next attempt must start clean"
         );
+    }
+
+    #[tokio::test]
+    async fn a_download_past_the_models_size_is_stopped_and_removed() {
+        // Raw socket: a body with no length and no end.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/m.bin", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let _ = socket.read(&mut [0u8; 2048]);
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n");
+            while socket.write_all(&[0u8; 100]).is_ok() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let dir = model_dir("oversized", None);
+
+        let result =
+            tokio::time::timeout(Duration::from_secs(10), ensure_model(test_model(url), &dir))
+                .await
+                .expect("an endless download must be stopped");
+
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("more than its 200 bytes"), "{err}");
+        assert!(!dir.join("ggml-test.bin.part").exists());
     }
 
     #[tokio::test]

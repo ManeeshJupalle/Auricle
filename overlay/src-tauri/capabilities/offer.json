@@ -3,5 +3,5 @@
   "identifier": "offer",
   "description": "Call offer webview: it listens for its own state, and its two buttons answer through the app's own command.",
   "windows": ["offer"],
-  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten", "offer-commands"]
 }

@@ -67,8 +67,9 @@ export function About() {
       <section className="panel">
         <h2>Diagnostics</h2>
         <p className="note">
-          Crashes are written to a local file and never sent anywhere. If you hit a bug, copy the
-          diagnostics and attach them to a{' '}
+          Auricle writes its crashes to a local file and sends them nowhere. Windows may send
+          Microsoft its own error report, depending on Diagnostics &amp; feedback in Windows
+          Settings. If you hit a bug, copy the diagnostics and attach them to a{' '}
           <a
             href="https://github.com/ManeeshJupalle/Auricle/issues"
             target="_blank"

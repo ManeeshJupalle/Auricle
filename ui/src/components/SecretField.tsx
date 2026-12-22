@@ -78,7 +78,9 @@ export function SecretField({
           aria-label={`${label} API key`}
           value={value}
           placeholder={ready ? 'Replace stored key…' : 'Paste API key…'}
-          autoComplete="off"
+          // "off" still gets an offer to save the key in the browser's own
+          // password manager, and this doesn't, in Chrome and in Edge.
+          autoComplete="one-time-code"
           spellCheck={false}
           onChange={(e) => setValue(e.target.value)}
           onKeyDown={(e) => {

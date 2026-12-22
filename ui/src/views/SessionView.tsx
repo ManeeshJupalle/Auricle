@@ -18,15 +18,19 @@ import { fmtTs, TurnDoc, type TurnDocHandle } from '../components/TurnDoc';
 import { TapeLegend, WhereMark } from '../components/TwoVoices';
 import { canTranscribeSaved, savedPickLabel } from '../components/Sidebar';
 import { VuMeter } from '../components/VuMeter';
-import { buildTurns, useAuricle, type Row } from '../store';
+import { buildTurns, storedVersion, useAuricle, type Row } from '../store';
 import {
+  deviceLostLine,
   providerName,
   providerPlace,
   providerWhere,
   retranscribedLine,
+  savedDeviceLostLine,
   templateName,
   transcriptionStoppedLine,
+  unsavedLine,
   withoutRepeatedTitle,
+  wordsMissingLine,
 } from '../words';
 
 const reducedMotion =
@@ -34,6 +38,7 @@ const reducedMotion =
   window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 import type {
   AskInfo,
+  DeviceLost,
   LlmProviderInfo,
   ProviderInfo,
   SessionDetail,
@@ -104,8 +109,9 @@ export function SessionView({
   const deviceLost = useAuricle((s) => s.deviceLost);
   const lastError = useAuricle((s) => s.lastError);
   const liveStopped = useAuricle((s) => s.transcriptionStopped);
+  const unsaved = useAuricle((s) => s.unsaved[sessionId] ?? 0);
 
-  const sessionsVersion = useAuricle((s) => s.sessionsVersion);
+  const stored = useAuricle((s) => storedVersion(s, sessionId));
   const isLive = activeSession === sessionId;
   const [detail, setDetail] = useState<SessionDetail | null>(null);
   const [tab, setTab] = useState<'transcript' | 'summary' | 'asks'>('transcript');
@@ -158,13 +164,13 @@ export function SessionView({
     }
   }, [sessionId, isLive]);
 
-  // When the session we're watching live gets stopped — or its auto-title
-  // lands (session_updated bumps sessionsVersion) — fetch the stored form.
+  // When the session we're watching live gets stopped — or its auto-title or
+  // its last lines land, which can be during the next one — fetch the stored form.
   useEffect(() => {
-    if (!isLive && engineState === 'idle') {
+    if (stored !== null) {
       api.session(sessionId).then(setDetail).catch(() => {});
     }
-  }, [isLive, engineState, sessionId, sessionsVersion]);
+  }, [sessionId, stored]);
 
   // No stored asks is the usual case, so a failure here just leaves the tab out.
   useEffect(() => {
@@ -353,6 +359,10 @@ export function SessionView({
   const savedStopped = (detail?.meta as Record<string, unknown> | undefined)?.[
     'transcription_stopped'
   ] as TranscriptionStopped | undefined;
+  const savedLost = (detail?.meta as Record<string, unknown> | undefined)?.['device_lost'] as
+    | Record<string, DeviceLost>
+    | undefined;
+  const wordsMissing = wordsMissingLine(detail?.meta['dropped']);
   const loadFailed = !isLive && !detail && error !== null;
 
   const retry = () => {
@@ -551,7 +561,7 @@ export function SessionView({
               <>
                 <span className="meta-item">{fmtLongDate(detail.started_at)}</span>
                 <span className="meta-item">
-                  {detail.ended_at ? fmtLength(detail.ended_at - detail.started_at) : 'In progress'}
+                  {detail.ended_at ? fmtLength(detail.ended_at - detail.started_at) : 'Length unknown'}
                 </span>
                 <span className="meta-item where">
                   <WhereMark place={providerPlace(detail.stt_provider)} />
@@ -666,11 +676,7 @@ export function SessionView({
       <div
         className={`session-tape ${isLive ? 'live' : ''} ${tab === 'transcript' ? '' : 'no-frame'}`}
       >
-        <TapeLegend
-          lost={
-            isLive && deviceLost ? (deviceLost.startsWith('mic') ? 'mic' : 'loopback') : undefined
-          }
-        />
+        <TapeLegend lost={isLive ? Object.keys(deviceLost) : undefined} />
         {isLive ? (
           <LiveTape showPen={!reducedMotion} onPick={(t) => openAt(t, false)} />
         ) : (
@@ -686,13 +692,9 @@ export function SessionView({
         )}
       </div>
 
-      {deviceLost && isLive && (
+      {Object.keys(deviceLost).length > 0 && isLive && (
         <div className="banner">
-          <span>
-            <strong>Audio device lost.</strong>{' '}
-            {deviceLost.replace(/^mic: /, '').replace(/^loopback: /, 'System audio: ')}. Reconnect
-            it, then stop and start a new recording to capture that side again.
-          </span>
+          <span>{deviceLostLine(deviceLost)}</span>
         </div>
       )}
       {/* lastError is announced from App's status line, so only this view's
@@ -720,16 +722,32 @@ export function SessionView({
       )}
       {/* The stop's own error says the same thing less plainly. */}
       {!error && isLive && !liveStopped && lastError && <div className="banner">{lastError}</div>}
+      {/* Kept after the stop: the saved transcript is the one short of these. */}
+      {unsaved > 0 && (
+        <div className="banner">
+          <span>{unsavedLine(unsaved)}</span>
+        </div>
+      )}
       {!isLive && savedStopped && (
         <div className="banner passing">
           <span>{transcriptionStoppedLine(savedStopped, fmtTs(savedStopped.at_ms))}</span>
         </div>
       )}
+      {!isLive && savedLost && (
+        <div className="banner passing">
+          <span>{savedDeviceLostLine(savedLost, fmtTs)}</span>
+        </div>
+      )}
+      {!isLive && wordsMissing && (
+        <div className="banner passing">
+          <span>{wordsMissing}</span>
+        </div>
+      )}
       {interrupted && (
         <div className="banner passing">
           <span>
-            Auricle closed unexpectedly during this meeting, so the recording ends at{' '}
-            {fmtTs(mapTurns[mapTurns.length - 1]?.endMs ?? 0)}. Everything before that was saved.
+            This meeting did not finish saving, most likely because Auricle closed unexpectedly. The
+            last line saved ends at {fmtTs(mapTurns[mapTurns.length - 1]?.endMs ?? 0)}.
           </span>
         </div>
       )}

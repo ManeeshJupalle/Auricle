@@ -25,8 +25,9 @@ function dayBucket(unixSecs: number): string {
   return 'Earlier';
 }
 
-function fmtDuration(s: SessionSummary): string {
-  if (s.ended_at === null) return 'Recording';
+/** A meeting that is over but has no end time is one whose end was never saved. */
+export function fmtDuration(s: SessionSummary, activeSession: string | null): string {
+  if (s.ended_at === null) return s.id === activeSession ? 'Recording' : 'Length unknown';
   const mins = Math.round(Math.max(0, s.ended_at - s.started_at) / 60);
   const length = mins < 60 ? `${mins} min` : `${Math.floor(mins / 60)} h ${mins % 60} min`;
   return s.meta.interrupted === true ? `${length}, cut off` : length;
@@ -440,7 +441,7 @@ export function Sidebar({
                   <span className="side-meta">
                     <WhereMark place={providerPlace(s.stt_provider)} small />
                     <span>{fmtDate(s.started_at)}</span>
-                    <span>{fmtDuration(s)}</span>
+                    <span>{fmtDuration(s, activeSession)}</span>
                   </span>
                 </button>
                 <span className="side-actions">

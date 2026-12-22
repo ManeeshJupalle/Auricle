@@ -15,16 +15,24 @@ impl SseLineParser {
     /// chunk can end inside a multibyte character, so nothing is decoded
     /// until its line is whole: `\n` never occurs inside a UTF-8 sequence.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<String> {
+        // What was left from before is a line without its end, so only the new
+        // bytes are searched, and the lines read go in one drain: a long line,
+        // or many short ones, would otherwise cost its length squared.
+        let mut searched = self.buf.len();
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
-        while let Some(nl) = self.buf.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = self.buf.drain(..=nl).collect();
-            let line = String::from_utf8_lossy(&line);
-            let line = line.trim_end_matches(['\n', '\r']);
+        let mut start = 0;
+        while let Some(nl) = self.buf[searched..].iter().position(|b| *b == b'\n') {
+            let end = searched + nl;
+            let line = String::from_utf8_lossy(&self.buf[start..end]);
+            let line = line.trim_end_matches('\r');
             if let Some(payload) = line.strip_prefix("data:") {
                 out.push(payload.strip_prefix(' ').unwrap_or(payload).to_string());
             }
+            start = end + 1;
+            searched = start;
         }
+        self.buf.drain(..start);
         out
     }
 }
@@ -48,6 +56,22 @@ mod tests {
         assert!(p.push(b"xt\":\"he").is_empty());
         let out = p.push(b"llo\"}\n");
         assert_eq!(out, vec!["{\"text\":\"hello\"}"]);
+    }
+
+    #[test]
+    fn a_long_line_and_many_short_ones_take_time_in_step_with_their_size() {
+        let started = std::time::Instant::now();
+        let mut p = SseLineParser::default();
+        let mut line = b"data: ".to_vec();
+        line.resize(4 << 20, b'x');
+        for chunk in line.chunks(1448) {
+            assert!(p.push(chunk).is_empty());
+        }
+        assert_eq!(p.push(b"\n")[0].len(), line.len() - 6);
+        assert!(p.push(&b":\n".repeat(1 << 20)).is_empty());
+        // Well under a second. Searching and moving the whole buffer each time
+        // takes minutes.
+        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
     }
 
     #[test]

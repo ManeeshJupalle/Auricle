@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from './api';
-import { liveStatus, TURN_GAP_MS, TURN_MAX_MS, useAuricle } from './store';
+import { liveStatus, storedVersion, TURN_GAP_MS, TURN_MAX_MS, useAuricle } from './store';
 import type { Health, SegmentInfo, SessionDetail, WsEvent } from './types';
 import { resync } from './ws';
 
@@ -32,6 +32,8 @@ beforeEach(() => {
   useAuricle.setState({
     engineState: 'idle',
     activeSession: null,
+    dictating: false,
+    unsaved: {},
     retranscribing: null,
     retranscribed: null,
   });
@@ -331,6 +333,7 @@ describe('reconnect resync', () => {
     version: '0',
     state: active ? 'recording' : 'idle',
     active_session: active,
+    dictating: false,
     retranscribing: null,
   });
   const detail = (transcript: SegmentInfo[] = []): SessionDetail => ({
@@ -503,14 +506,54 @@ describe('reconnect resync', () => {
     expect(useAuricle.getState().transcriptionStopped).toEqual(stopped);
   });
 
+  it('a reload mid-meeting still says which devices were lost, and when', async () => {
+    const lost = { mic: { at_ms: 61_000, message: 'unplugged' } };
+    vi.spyOn(api, 'health').mockResolvedValue(health('s8'));
+    vi.spyOn(api, 'session').mockResolvedValue({
+      ...detail(),
+      id: 's8',
+      meta: { device_lost: lost },
+    });
+
+    await resync();
+
+    expect(useAuricle.getState().deviceLost).toEqual(lost);
+  });
+
+  it('a reload during a dictation still shows it, and a dropped connection drops a stale one', async () => {
+    const answer = vi.spyOn(api, 'health').mockResolvedValue({ ...health(null), dictating: true });
+    await resync();
+    expect(useAuricle.getState().dictating).toBe(true);
+
+    answer.mockResolvedValue(health(null));
+    await resync();
+    expect(useAuricle.getState().dictating).toBe(false);
+  });
+
+  it('takes the lines not saved from the engine, as their event may have been missed', async () => {
+    apply({ type: 'save_failed', session: 's1', unsaved: 3 });
+    const answer = vi.spyOn(api, 'health').mockResolvedValue({ ...health(null), unsaved: {} });
+    await resync();
+    expect(useAuricle.getState().unsaved).toEqual({});
+
+    // After a reload, or for a meeting that ended while nobody was connected.
+    answer.mockResolvedValue({ ...health(null), unsaved: { s1: 2 } });
+    await resync();
+    expect(useAuricle.getState().unsaved).toEqual({ s1: 2 });
+  });
+
   it('a different session does not inherit the previous one\'s banners', async () => {
-    useAuricle.setState({ activeSession: 's6', deviceLost: 'mic: unplugged', lastError: 'old' });
+    useAuricle.setState({
+      activeSession: 's6',
+      deviceLost: { mic: { at_ms: 0, message: 'unplugged' } },
+      lastError: 'old',
+    });
     vi.spyOn(api, 'health').mockResolvedValue(health('s7'));
     vi.spyOn(api, 'session').mockResolvedValue(detail());
 
     await resync();
 
-    expect(useAuricle.getState().deviceLost).toBeNull();
+    expect(useAuricle.getState().deviceLost).toEqual({});
     expect(useAuricle.getState().lastError).toBeNull();
   });
 });
@@ -646,6 +689,34 @@ describe('screen reader status', () => {
     expect(status()).toContain('provider hiccup');
   });
 
+  it('says when both devices are gone, not just the last one', () => {
+    apply({ type: 'session_started', session: 's1', title: 'T', stt_provider: 'x' });
+    apply({ type: 'device_lost', session: 's1', channel: 'mic', message: 'unplugged' });
+    expect(status()).not.toContain('recording nothing');
+    apply({ type: 'device_lost', session: 's1', channel: 'loopback', message: 'gone' });
+    expect(status()).toContain('unplugged. System audio: gone.');
+    expect(status()).toContain('Auricle may be recording nothing now.');
+  });
+
+  it('says when lines could not be saved, until they are', () => {
+    apply({ type: 'session_started', session: 's1', title: 'T', stt_provider: 'x' });
+    apply({ type: 'save_failed', session: 's1', unsaved: 2 });
+    const first = status();
+    expect(first).toContain('Some lines of this transcript are not saved.');
+    // The count goes up with every line spoken, and must not be read out each time.
+    apply({ type: 'save_failed', session: 's1', unsaved: 3 });
+    expect(status()).toBe(first);
+    apply({ type: 'save_failed', session: 's1', unsaved: 0 });
+    expect(status()).toBe('Recording.');
+  });
+
+  it('says when a dictation has the microphone, whoever started it', () => {
+    apply({ type: 'dictation_started', id: 'd1', provider: 'whisper-local' });
+    expect(status()).toContain('Dictation is using your microphone.');
+    apply({ type: 'dictation_stopped', id: 'd1' });
+    expect(status()).toBe('Not recording.');
+  });
+
   it('does not keep repeating a finished session\'s errors', () => {
     apply({ type: 'session_started', session: 's1', title: 'T', stt_provider: 'x' });
     apply({ type: 'error', session: 's1', message: 'provider hiccup' });
@@ -755,9 +826,56 @@ describe('meters and diagnostics', () => {
     apply({ type: 'error', session: 's1', message: 'provider hiccup' });
     apply({ type: 'lag', dropped_partials: 12 });
     const s = useAuricle.getState();
-    expect(s.deviceLost).toContain('unplugged');
+    expect(s.deviceLost['mic'].message).toBe('unplugged');
     expect(s.lastError).toBe('provider hiccup');
     expect(s.droppedPartials).toBe(12);
     expect(s.order).toHaveLength(1);
+  });
+});
+
+describe('lines the engine could not save', () => {
+  const unsaved = () => useAuricle.getState().unsaved['s1'];
+
+  it('stay on record for their meeting once it is over and another starts', () => {
+    apply({ type: 'session_started', session: 's1', title: 'T', stt_provider: 'x' });
+    apply({ type: 'save_failed', session: 's1', unsaved: 3 });
+    apply({ type: 'session_stopped', session: 's1' });
+    expect(unsaved()).toBe(3);
+    apply({ type: 'session_started', session: 's2', title: 'T', stt_provider: 'x' });
+    expect(unsaved()).toBe(3);
+  });
+
+  const stored = (session: string) => storedVersion(useAuricle.getState(), session);
+
+  it('have the meeting reread once they are saved after all', () => {
+    apply({ type: 'save_failed', session: 's1', unsaved: 3 });
+    const v0 = stored('s1');
+    apply({ type: 'save_failed', session: 's1', unsaved: 0 });
+    expect(unsaved()).toBe(0);
+    expect(stored('s1')).not.toBe(v0);
+  });
+
+  it('have it reread while another meeting is recording, too', () => {
+    apply({ type: 'session_started', session: 's1', title: 'T', stt_provider: 'x' });
+    apply({ type: 'save_failed', session: 's1', unsaved: 1 });
+    apply({ type: 'session_stopped', session: 's1' });
+    apply({ type: 'session_started', session: 's2', title: 'T', stt_provider: 'x' });
+    const v0 = stored('s1');
+    expect(v0).not.toBeNull();
+    apply({ type: 'save_failed', session: 's1', unsaved: 0 });
+    expect(stored('s1')).not.toBeNull();
+    expect(stored('s1')).not.toBe(v0);
+  });
+
+  it('leave other pages alone when they are the live meeting\'s', () => {
+    apply({ type: 'session_started', session: 's2', title: 'T', stt_provider: 'x' });
+    const v0 = stored('s1');
+    apply({ type: 'save_failed', session: 's2', unsaved: 1 });
+    apply({ type: 'save_failed', session: 's2', unsaved: 0 });
+    expect(stored('s1')).toBe(v0);
+    // The live page reads the socket, and its stored form once it is over.
+    expect(stored('s2')).toBeNull();
+    apply({ type: 'session_stopped', session: 's2' });
+    expect(stored('s2')).not.toBeNull();
   });
 });

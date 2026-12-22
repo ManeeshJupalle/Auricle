@@ -653,8 +653,11 @@ async fn a_meeting_cannot_start_during_a_dictation() {
         (health["state"].as_str(), &health["active_session"]),
         (Some("idle"), &serde_json::Value::Null)
     );
+    // It says so in a field of its own.
+    assert_eq!(health["dictating"], true);
 
     engine.stop_dictation(None).await.unwrap();
+    assert_eq!(get(&base, "/api/v1/health").await["dictating"], false);
     probe.refuse.store(false, Ordering::SeqCst);
     let id = engine.start_session(meeting()).await.unwrap();
     stop_meeting(&engine, &id).await;
@@ -775,6 +778,47 @@ async fn the_cap_stops_a_dictation_nobody_stopped_and_keeps_its_text_for_the_sto
         engine.stop_dictation(None).await,
         Err(DictationError::NotActive)
     ));
+}
+
+/// A dictation the cap has stopped, still waiting for the last of its text.
+async fn capped_and_finishing(engine: &Arc<Engine>, probe: &Probe) {
+    probe.answer_at_finish.store(true, Ordering::SeqCst);
+    let started = engine.start_dictation(DictationParams {
+        max_duration: Some(Duration::from_secs(1)),
+        ..dictation()
+    });
+    started.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1_300)).await;
+}
+
+#[tokio::test]
+async fn a_cancel_after_the_cap_does_not_wait_for_the_last_text() {
+    let (engine, probe) = engine("cap-cancel");
+    // A provider that would take a minute over the last of the audio.
+    probe.finish_ms.store(60_000, Ordering::SeqCst);
+    capped_and_finishing(&engine, &probe).await;
+    assert!(engine.dictating(), "it should still be finishing");
+
+    tokio::time::timeout(Duration::from_secs(5), engine.cancel_dictation(None))
+        .await
+        .expect("the cancel waited for the provider")
+        .unwrap();
+
+    assert!(!engine.dictating());
+    assert_eq!(probe.closed.load(Ordering::SeqCst), 0, "it finished anyway");
+    let id = engine.start_session(meeting()).await.unwrap();
+    engine.stop_session(&id).unwrap();
+}
+
+#[tokio::test]
+async fn a_stop_after_the_cap_still_waits_for_the_last_text() {
+    let (engine, probe) = engine("cap-stop");
+    probe.finish_ms.store(800, Ordering::SeqCst);
+    capped_and_finishing(&engine, &probe).await;
+
+    let dictated = engine.stop_dictation(None).await.unwrap();
+    assert!(!dictated.text.is_empty());
+    assert_eq!(dictated.text, probe.said());
 }
 
 /// Events up to and including the next `dictation_stopped`.
@@ -982,6 +1026,24 @@ async fn a_client_gone_mid_stop_cannot_wedge_the_mic() {
     .await;
     let id = engine.start_session(meeting()).await.unwrap();
     stop_meeting(&engine, &id).await;
+}
+
+#[tokio::test]
+async fn a_stop_whose_caller_left_gives_up_on_the_last_text() {
+    let (engine, probe) = engine("left-mid-stop");
+    // A provider that would take a minute over the last of the audio.
+    probe.finish_ms.store(60_000, Ordering::SeqCst);
+    engine.start_dictation(dictation()).await.unwrap();
+    until("something heard", || probe.said().contains(HEARD)).await;
+
+    // Past the tail: the mic is closed, and the provider still at work.
+    let abandoned = tokio::time::timeout(Duration::from_secs(1), engine.stop_dictation(None));
+    assert!(abandoned.await.is_err(), "stop should still be waiting");
+
+    until("the mic to be free", || !engine.dictating()).await;
+    assert_eq!(probe.closed.load(Ordering::SeqCst), 0, "it finished anyway");
+    engine.start_dictation(dictation()).await.unwrap();
+    engine.cancel_dictation(None).await.unwrap();
 }
 
 #[tokio::test]

@@ -14,7 +14,9 @@ use auricle_core::{Error, Result};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 
-use crate::stream::{parse_stream_frame, SseParser, TokenUsage, DONE_SENTINEL};
+use crate::stream::{
+    answer_too_long, parse_stream_frame, SseParser, TokenUsage, DONE_SENTINEL, MAX_ANSWER,
+};
 use crate::LlmProvider;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -31,6 +33,13 @@ const MAX_ATTEMPTS: u32 = 4;
 const BASE_BACKOFF: Duration = Duration::from_secs(1);
 /// Ceiling on one 429 wait, even when the server advises longer.
 const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(60);
+
+/// The most of an answer that comes whole. A model's longest is under 1 MB,
+/// so more than this is a server that doesn't stop, and holding all it sends
+/// would end the daemon, and a recording with it.
+const MAX_BODY: usize = 16 * 1024 * 1024;
+/// How much of an error's text is read.
+const MAX_ERROR_BODY: usize = 64 * 1024;
 
 /// Appended to output cut off by `finish_reason: length`. A cut-off answer
 /// is still worth keeping, but must never read as complete.
@@ -127,7 +136,7 @@ impl OpenAiChatProvider {
                 }
                 Error::Config(format!(
                     "llm request to {} failed: {}",
-                    self.endpoint,
+                    auricle_core::without_credentials(&self.endpoint),
                     http_error(&e)
                 ))
             })?;
@@ -140,8 +149,16 @@ impl OpenAiChatProvider {
                 tokio::time::sleep(wait).await;
                 continue;
             }
+            if status.is_redirection() {
+                return Err(Error::Config(format!(
+                    "llm {} returned HTTP {status}{}. Auricle doesn't follow redirects; \
+                     set base_url to the address that answers",
+                    self.id,
+                    redirect_target(&resp)
+                )));
+            }
             if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
+                let body = error_text(resp).await;
                 // Ollama's answer for a model that was never pulled (fixture
                 // `ollama_badmodel_error.txt`).
                 if self.id == "ollama" && status.as_u16() == 404 && body.contains("not found") {
@@ -162,6 +179,7 @@ impl OpenAiChatProvider {
 /// heard of it, so it says where to get it. No closing full stop: callers put
 /// their own sentence after it.
 pub(crate) fn ollama_not_answering(base_url: &str, model: &str) -> String {
+    let base_url = auricle_core::without_credentials(base_url);
     format!(
         "Ollama isn't answering at {base_url}. Install it from ollama.com or start it, \
          then run \"ollama pull {model}\" in a terminal"
@@ -177,13 +195,56 @@ pub(crate) fn ollama_model_missing(model: &str) -> String {
 }
 
 /// A request error in words: reqwest's own text for a timeout is only "error
-/// sending request".
+/// sending request". Of the address it names, only the host stays: the rest
+/// can be a password with a `/`, `?` or `#` in it.
 pub(crate) fn http_error(e: &reqwest::Error) -> String {
     if e.is_timeout() {
-        "timed out waiting for the server".to_string()
-    } else {
-        e.to_string()
+        return "timed out waiting for the server".to_string();
     }
+    let text = e.to_string();
+    match e.url() {
+        Some(url) => text.replace(url.as_str(), &url.origin().ascii_serialization()),
+        None => text,
+    }
+}
+
+/// Where a redirect points, as ` to <url>`: no credentials, no query.
+fn redirect_target(resp: &reqwest::Response) -> String {
+    let target = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|l| resp.url().join(l.to_str().ok()?).ok());
+    let Some(mut url) = target else {
+        return String::new();
+    };
+    url.set_query(None);
+    url.set_fragment(None);
+    format!(" to {}", auricle_core::without_credentials(url.as_str()))
+}
+
+/// The body of an answer, up to [`MAX_BODY`].
+pub(crate) async fn read_body(mut resp: reqwest::Response) -> std::result::Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| http_error(&e))? {
+        if body.len() + chunk.len() > MAX_BODY {
+            return Err(format!("it is over {} MB", MAX_BODY >> 20));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// The text of an error, up to [`MAX_ERROR_BODY`], or as much as came.
+pub(crate) async fn error_text(mut resp: reqwest::Response) -> String {
+    let mut body = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let room = MAX_ERROR_BODY - body.len();
+        body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        if chunk.len() >= room {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&body).into_owned()
 }
 
 /// Ollama is self-hosted wherever it lives; anything else is local only if it
@@ -208,8 +269,11 @@ fn http_client(read_timeout: Duration, base_url: &str) -> reqwest::Client {
 /// the Windows proxy setting or `HTTP_PROXY`, and exempts only the hosts those
 /// list by name, so behind a proxy a request to a local Ollama would go to the
 /// proxy and fail. A remote URL keeps the proxy: a cloud provider may need it.
+///
+/// It follows no redirect. One would send the transcript, or a sign-in's
+/// refresh token, on to a host the egress ledger never named.
 pub(crate) fn client_builder(base_url: &str) -> reqwest::ClientBuilder {
-    let builder = reqwest::Client::builder();
+    let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
     if auricle_core::is_loopback_url(base_url) {
         builder.no_proxy()
     } else {
@@ -244,10 +308,10 @@ impl OpenAiChatProvider {
             stream_options: None,
         };
         let resp = self.send_checked(&request, patient).await?;
-        let body: ChatResponse = resp
-            .json()
+        let body: ChatResponse = read_body(resp)
             .await
-            .map_err(|e| Error::Config(format!("parsing llm response: {}", http_error(&e))))?;
+            .and_then(|body| serde_json::from_slice(&body).map_err(|e| e.to_string()))
+            .map_err(|e| Error::Config(format!("parsing llm response: {e}")))?;
         let choice = body.choices.first();
         let content = choice
             .map(|c| c.message.content.trim().to_string())
@@ -313,12 +377,11 @@ impl LlmProvider for OpenAiChatProvider {
         let mut usage = None;
         let mut finish = None;
         let mut saw_done = false;
-        let mut sent_any = false;
+        let mut sent = 0;
+        let failed = |why: String| Error::Config(format!("llm {} stream failed: {why}", self.id));
         'stream: while let Some(chunk) = body.next().await {
-            let chunk = chunk.map_err(|e| {
-                Error::Config(format!("llm {} stream failed: {}", self.id, http_error(&e)))
-            })?;
-            for payload in parser.push(&chunk) {
+            let chunk = chunk.map_err(|e| failed(http_error(&e)))?;
+            for payload in parser.push(&chunk).map_err(failed)? {
                 if payload == DONE_SENTINEL {
                     saw_done = true;
                     break 'stream;
@@ -339,14 +402,17 @@ impl LlmProvider for OpenAiChatProvider {
                     finish = frame.finish;
                 }
                 if let Some(delta) = frame.delta {
+                    sent += delta.len();
+                    if sent > MAX_ANSWER {
+                        return Err(failed(answer_too_long()));
+                    }
                     if tx.send(delta).await.is_err() {
                         return Ok(usage); // consumer gone: abandon quietly
                     }
-                    sent_any = true;
                 }
             }
         }
-        if !sent_any {
+        if sent == 0 {
             // A reasoning model can think its way to a stop with no
             // answer content at all; treat it like the empty completion
             // in `complete`.
@@ -375,6 +441,20 @@ mod tests {
     use super::*;
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn only_the_start_of_an_error_is_read() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("x".repeat(1 << 20)))
+            .mount(&server)
+            .await;
+
+        let resp = client_builder(&server.uri()).build().unwrap();
+        let resp = resp.get(server.uri()).send().await.unwrap();
+
+        assert_eq!(error_text(resp).await.len(), MAX_ERROR_BODY);
+    }
 
     #[tokio::test]
     async fn stalled_endpoint_fails_instead_of_hanging() {

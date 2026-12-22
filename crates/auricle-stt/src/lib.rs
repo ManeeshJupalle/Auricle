@@ -32,13 +32,29 @@ pub use deepgram::DeepgramProvider;
 pub use openai_batch::OpenAiBatchProvider;
 
 /// A request error in words: reqwest's own text for a timeout is only "error
-/// sending request".
+/// sending request". Of the address it names, only the host stays: the rest
+/// can be a password with a `/`, `?` or `#` in it.
 fn http_error(e: &reqwest::Error) -> String {
     if e.is_timeout() {
-        "timed out waiting for the server".to_string()
-    } else {
-        e.to_string()
+        return "timed out waiting for the server".to_string();
     }
+    let text = e.to_string();
+    match e.url() {
+        Some(url) => text.replace(url.as_str(), &url.origin().ascii_serialization()),
+        None => text,
+    }
+}
+
+/// Longest text taken from one provider reply. A reply covers seconds of audio
+/// and this is minutes of speech, so only a broken or hostile one is cut; the
+/// checks that follow compare words with words, and stall on megabytes.
+#[cfg(feature = "cloud")]
+const MAX_TEXT_BYTES: usize = 4096;
+
+/// At most `max` bytes of `text`, never splitting a character.
+#[cfg(feature = "cloud")]
+fn cut_text(text: &str, max: usize) -> &str {
+    &text[..text.floor_char_boundary(max)]
 }
 
 /// How a provider processes audio.
@@ -67,12 +83,14 @@ pub struct SessionCfg {
     pub language: String,
 }
 
-/// What a session has shed so far.
+/// What a session has lost so far: chunks its queue shed, and finals whose
+/// transcription failed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SttDrops {
-    /// Every chunk shed, interim or final.
+    /// Every chunk lost, interim or final.
     pub chunks: u64,
-    /// The finals among `chunks`: transcript lost, not a skipped partial.
+    /// The finals among `chunks`: transcript lost, not a skipped partial. A
+    /// stretch of streamed audio that went unanswered counts as one.
     pub finals: u64,
 }
 
@@ -91,8 +109,11 @@ pub trait SttProvider: Send + Sync {
 pub trait SttSession: Send {
     async fn feed(&mut self, chunk: AudioChunk) -> Result<()>;
     async fn next_event(&mut self) -> Option<SttEvent>;
+    /// Ask the worker to wind down, and wait for it. Cancel safe: the worker
+    /// stays the session's, so dropping the session still ends it.
     async fn finish(&mut self) -> Result<Vec<Segment>>;
-    /// Running totals of what this session shed; still valid after `finish`.
+    /// Running totals of what this session lost; still valid after `finish`,
+    /// and then with any final it was given and never got to.
     fn drops(&self) -> SttDrops {
         SttDrops::default()
     }

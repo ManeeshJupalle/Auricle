@@ -2,29 +2,38 @@
 // audio, capture screenshots, and prove reconnect recovery.
 //
 // Usage: node ui_drive.mjs <auricle.exe path> <shots dir> [--skip-reconnect]
-// Assumes: daemon NOT running (script owns its lifecycle); DEEPGRAM_API_KEY
-// available for the deepgram session; AURICLE_DRIVE_WAV pointing at a WAV
-// with clear speech (generate one with your OS text-to-speech).
+// Starts its own daemon, on a spare port with an empty data folder, and stops
+// only that one. Assumes: DEEPGRAM_API_KEY available for the deepgram session;
+// AURICLE_DRIVE_WAV pointing at a WAV with clear speech (generate one with your
+// OS text-to-speech).
 
 import { chromium } from 'playwright';
-import { execFile, spawn } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const EXE = process.argv[2];
 const SHOTS = process.argv[3];
 const SKIP_RECONNECT = process.argv.includes('--skip-reconnect');
-const BASE = 'http://127.0.0.1:4820';
+const ADDR = '127.0.0.1:4899';
+const BASE = `http://${ADDR}`;
+const DATA = mkdtempSync(join(tmpdir(), 'auricle-drive-'));
 const TTS = process.env.AURICLE_DRIVE_WAV ?? `${process.env.TEMP}\\auricle_drive_tts.wav`;
 
 mkdirSync(SHOTS, { recursive: true });
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+let daemon;
 function startDaemon() {
-  const child = spawn(EXE, ['serve'], { stdio: 'ignore', detached: true });
-  child.unref();
-  return child;
+  daemon = spawn(EXE, ['serve', '--bind', ADDR], {
+    stdio: 'ignore',
+    env: { ...process.env, LOCALAPPDATA: DATA },
+  });
 }
+// A failed run must not leave it recording.
+process.on('exit', () => daemon?.kill());
 
 async function waitHealthy() {
   for (let i = 0; i < 40; i++) {
@@ -39,7 +48,8 @@ async function waitHealthy() {
 
 function killDaemon() {
   return new Promise((resolve) => {
-    execFile('taskkill', ['/F', '/IM', 'auricle.exe'], () => resolve());
+    daemon.once('exit', resolve);
+    daemon.kill();
   });
 }
 
@@ -135,4 +145,5 @@ if (!SKIP_RECONNECT) {
 
 await browser.close();
 await killDaemon();
+rmSync(DATA, { recursive: true, force: true });
 log('done');

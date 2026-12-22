@@ -41,8 +41,8 @@ export function TokenPrompt() {
         <p className="note">
           This copy of Auricle is protected by a token: the value of the{' '}
           <span className="mono">AURICLE_TOKEN</span> environment variable it was started with,
-          unless your config names another. Paste it here to connect. It is kept for this tab only
-          and forgotten when the tab closes.
+          unless your config names another. Paste it here to connect. It is kept for this tab, but
+          your browser may leave a copy on this computer, so use a private window on a shared one.
         </p>
         {reason === 'rejected' && (
           <div className="banner warn">That token was not accepted. Check it and try again.</div>
@@ -50,7 +50,8 @@ export function TokenPrompt() {
         <input
           type="password"
           aria-label="Access token"
-          autoComplete="off"
+          // As in SecretField: "off" still gets an offer to save it.
+          autoComplete="one-time-code"
           value={value}
           onChange={(e) => setValue(e.target.value)}
         />

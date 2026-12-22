@@ -1,6 +1,6 @@
 // How the interface says things. The API's ids stay in the API.
 
-import type { TranscriptionStopped } from './types';
+import type { DeviceLost, TranscriptionStopped } from './types';
 
 const PROVIDER_NAMES: Record<string, string> = {
   'whisper-local': 'Whisper',
@@ -36,6 +36,67 @@ export function transcriptionStoppedLine(t: TranscriptionStopped, at?: string): 
       ? ' Nothing after that was transcribed.'
       : '';
   return `${which} stopped at ${at}: ${why}${after}`;
+}
+
+const sentence = (text: string): string => text.replace(/\.?$/, '.');
+
+/** What a running meeting says about the devices it has lost, by channel. */
+export function deviceLostLine(lost: Record<string, DeviceLost>): string {
+  const why = Object.entries(lost)
+    .map(([channel, d]) => sentence(channel === 'mic' ? d.message : `System audio: ${d.message}`))
+    .join(' ');
+  return Object.keys(lost).length > 1
+    ? `Both audio devices lost: ${why} Auricle may be recording nothing now. Reconnect them, ` +
+        'then stop and start a new recording.'
+    : `Audio device lost: ${why} Reconnect it, then stop and start a new recording to capture ` +
+        'that side again.';
+}
+
+/** The same for a meeting that is over. `at` writes a session time. */
+export function savedDeviceLostLine(
+  lost: Record<string, DeviceLost>,
+  at: (ms: number) => string,
+): string {
+  return Object.entries(lost)
+    .map(([channel, d]) => {
+      const [device, side] =
+        channel === 'mic' ? ['The microphone', 'Your side'] : ['System audio', 'Their side'];
+      return (
+        `${device} was lost at ${at(d.at_ms)}: ${sentence(d.message)} ` +
+        `${side} may be missing from there on.`
+      );
+    })
+    .join(' ');
+}
+
+/**
+ * What a saved meeting says when its `meta.dropped` counts audio or lines that
+ * never reached the transcript, or null when nothing did. `stt_chunks` alone is
+ * only live previews skipped, and `bleed_finals` are repeats left out on purpose.
+ */
+export function wordsMissingLine(dropped: unknown): string | null {
+  const channels = (dropped ?? {}) as Record<string, Record<string, number> | undefined>;
+  const lost = (channel: string): boolean =>
+    Object.entries(channels[channel] ?? {}).some(([what, n]) => what !== 'stt_chunks' && n > 0);
+  const [mic, loopback] = [lost('mic'), lost('loopback')];
+  if (!mic && !loopback) return null;
+  const side = mic && loopback ? 'both sides' : mic ? 'your side' : 'their side';
+  return (
+    `Some words may be missing from ${side} of this transcript: part of the audio was lost or ` +
+    'could not be transcribed.'
+  );
+}
+
+/**
+ * What a meeting says about lines the engine could not write to its database.
+ * Without `count` it stays the same however many there are.
+ */
+export function unsavedLine(count?: number): string {
+  return (
+    `${count === 1 ? '1 line of this transcript is' : `${count ?? 'Some'} lines of this transcript are`} ` +
+    'not saved. The disk may be full: free up some space, because unsaved lines are lost when ' +
+    'Auricle closes.'
+  );
 }
 
 /** How a run to transcribe a saved meeting again ended. */
@@ -89,10 +150,12 @@ export function templateName(name: string): string {
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
-/** Which side of the line a provider's data ends up on, when we know the provider. */
+/**
+ * Which side of the line a provider's data ends up on, when we know the provider.
+ * Ollama isn't here: it runs some models on this machine and others in its cloud.
+ */
 const PROVIDER_PLACES: Record<string, 'local' | 'cloud'> = {
   'whisper-local': 'local',
-  ollama: 'local',
   deepgram: 'cloud',
   'groq-whisper': 'cloud',
   groq: 'cloud',
@@ -123,14 +186,19 @@ export function downloadLine(d: { doneMb: number; sizeMb: number }): string {
  * something new stays.
  */
 export function withoutRepeatedTitle(content: string, ...known: string[]): string {
-  const opening = /^\s*#{1,2}\s+(.+?)\s*(?:\r?\n|$)/.exec(content);
+  const start = content.trimStart();
+  // The first line is cut off before matching. `\s` matches every line break
+  // and `.` doesn't, so a pattern over the whole text can be made to backtrack
+  // for minutes by a heading padded with spaces.
+  const [line] = start.split(/\r\n|[\n\r\u2028\u2029]/, 1);
+  const opening = /^#{1,2}\s+(\S.*)$/.exec(line.trimEnd());
   if (!opening) return content;
   const heading = opening[1].toLowerCase();
   const repeats = known.some((name) => {
     const lower = name.toLowerCase();
     return lower.includes(heading) || heading.includes(lower);
   });
-  return repeats ? content.slice(opening[0].length) : content;
+  return repeats ? start.slice(line.length).trimStart() : content;
 }
 
 /** Calendar days since a moment, so 11 pm last night is yesterday even at 1 am. */

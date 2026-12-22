@@ -10,13 +10,12 @@ on:
   workflow_dispatch:
 
 jobs:
-  release:
+  # Builds and tests everything. Any npm or cargo dependency can run code in
+  # this job, so it gets no secrets and a read-only token.
+  build:
     runs-on: windows-latest
-    # Required reviewers for this environment are set in the repo settings;
-    # see RELEASING.md.
-    environment: release
     permissions:
-      contents: write # create the GitHub Release
+      contents: read
     env:
       # ggml has no runtime CPU dispatch and GGML_NATIVE defaults on, so the
       # engine would be compiled for whatever CPU the runner happens to have.
@@ -32,8 +31,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Nothing here pushes with git (tauri-action uses the REST API), so
-          # don't leave the write token in .git/config during npm and cargo.
+          # Nothing here pushes with git, so don't leave the token in
+          # .git/config during npm and cargo.
           persist-credentials: false
 
       # A workflow_dispatch from a branch would use the branch name as the tag.
@@ -97,7 +96,7 @@ jobs:
         run: npm test
 
       - name: Engine tests
-        run: cargo test
+        run: cargo test --locked
 
       # The engine is built with whisper.cpp's Vulkan backend, so local Whisper
       # runs on a dedicated GPU when the PC has one. That build needs the
@@ -131,7 +130,7 @@ jobs:
       - name: Build engine and stage the sidecar
         shell: pwsh
         run: |
-          cargo build --release -p auricle-cli --features vulkan --target-dir $env:ENGINE_TARGET_DIR
+          cargo build --release --locked -p auricle-cli --features vulkan --target-dir $env:ENGINE_TARGET_DIR
           New-Item -ItemType Directory -Force overlay/src-tauri/binaries | Out-Null
           Copy-Item "$env:ENGINE_TARGET_DIR/release/auricle.exe" `
             overlay/src-tauri/binaries/auricle-x86_64-pc-windows-msvc.exe -Force
@@ -142,8 +141,10 @@ jobs:
       # variable, so the cache reads OFF either way. GGML_AVX2 does tell them
       # apart. It is ON for the portable set, and OFF on a native build or on
       # one with no SIMD at all, which would run far too slowly to ship.
-      # GGML_VULKAN confirms the GPU backend made it into the build.
-      - name: Check ggml was not built for the runner's CPU
+      # GGML_VULKAN confirms the GPU backend made it into the build. The two
+      # CMAKE_*_FLAGS_RELEASE come from .cargo/config.toml. Without them the
+      # speech code is compiled unoptimized and with its debug asserts on.
+      - name: Check ggml's build flags
         shell: pwsh
         run: |
           $caches = @(Get-ChildItem "$env:ENGINE_TARGET_DIR/release/build/whisper-rs-sys-*/out/build/CMakeCache.txt")
@@ -151,7 +152,10 @@ jobs:
             Write-Output '::error::No whisper-rs-sys CMakeCache.txt found, so the ggml flags cannot be checked.'
             exit 1
           }
-          $wanted = [ordered]@{ GGML_NATIVE = 'OFF'; GGML_AVX2 = 'ON'; GGML_VULKAN = 'ON' }
+          $wanted = [ordered]@{
+            GGML_NATIVE = 'OFF'; GGML_AVX2 = 'ON'; GGML_VULKAN = 'ON'
+            CMAKE_C_FLAGS_RELEASE = '.*/O2 .*/DNDEBUG'; CMAKE_CXX_FLAGS_RELEASE = '.*/O2 .*/DNDEBUG'
+          }
           $failed = $false
           foreach ($cache in $caches) {
             foreach ($flag in $wanted.Keys) {
@@ -176,27 +180,128 @@ jobs:
         shell: pwsh
         run: ./overlay/src-tauri/stage-vc-runtime.ps1
 
-      # 3. Build the overlay, sign the updater artifacts, generate latest.json,
-      #    and open a draft Release with the MSI + latest.json attached.
-      - name: Build overlay and publish draft release
-        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+      # 3. Build the overlay and its MSI. --no-sign leaves out the updater
+      #    signature, which needs the key: the publish job makes it. --config
+      #    adds the staged Visual C++ runtime DLLs to the installer. bash,
+      #    because PowerShell can swallow the bare `--` before cargo's --locked.
+      - name: Build the overlay and its MSI
+        working-directory: overlay
+        shell: bash
+        run: npx tauri build --no-sign --config src-tauri/tauri.release.conf.json -- --locked
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: msi
+          path: overlay/src-tauri/target/release/bundle/msi/*.msi
+          if-no-files-found: error
+
+  # Signs the MSI and opens the draft release. This job holds the updater key
+  # and the write token, so it builds nothing and runs no install scripts.
+  publish:
+    needs: build
+    runs-on: windows-latest
+    # Required reviewers for this environment are set in the repo settings;
+    # see RELEASING.md.
+    environment: release
+    permissions:
+      contents: write # create the GitHub Release
+      id-token: write # sign the MSI's provenance
+      attestations: write # and store it on GitHub
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - name: Install the Tauri CLI
+        working-directory: overlay
+        run: npm ci --ignore-scripts
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: msi
+          path: msi
+
+      # Authenticode code signing (SmartScreen trust) is the remaining step,
+      # gated on a cert. It changes the MSI, so it has to come before the
+      # updater signature. See RELEASING.md.
+      - name: Sign the update
+        shell: pwsh
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Updater signature (integrity of the update payload). Generate once
           # with `npm run tauri signer generate`; store the private key + its
-          # password as these two repo secrets. NOT code signing.
+          # password as these two secrets of the release environment. NOT code
+          # signing.
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          # Authenticode code signing (SmartScreen trust) — the remaining step,
-          # gated on a cert. With Azure Trusted Signing, set a sign command in
-          # bundle.windows.signCommand and its secrets here. See RELEASING.md.
-          # TAURI_WINDOWS_SIGN_COMMAND: ${{ secrets.WINDOWS_SIGN_COMMAND }}
+        run: |
+          $msi = Get-Item msi/*.msi
+          Push-Location overlay
+          # By its path, not `npx tauri`: any installed package can claim the
+          # `tauri` command, and this step's environment holds the key.
+          node node_modules/@tauri-apps/cli/tauri.js signer sign --app-version $env:GITHUB_REF_NAME.Substring(1) $msi.FullName
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Pop-Location
+
+          # Installed copies trust one key. Its id is 8 bytes, after the first
+          # two, of the public key and of every signature made with it.
+          function Get-KeyId([string]$Encoded) {
+            $line = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Encoded)).Split("`n")[1]
+            [Convert]::ToHexString([Convert]::FromBase64String($line), 2, 8)
+          }
+          $config = Get-Content -Raw overlay/src-tauri/tauri.conf.json | ConvertFrom-Json
+          if ((Get-KeyId (Get-Content -Raw "$($msi.FullName).sig")) -ne (Get-KeyId $config.plugins.updater.pubkey)) {
+            Write-Output '::error::TAURI_SIGNING_PRIVATE_KEY is not the key installed copies trust, so they would refuse this update.'
+            exit 1
+          }
+
+      # Ties the MSI to this workflow and commit. RELEASING.md says how to check it.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          projectPath: overlay
-          # Adds the staged Visual C++ runtime DLLs to the installer.
-          args: --config src-tauri/tauri.release.conf.json
-          tagName: ${{ github.ref_name }}
-          releaseName: 'Auricle Copilot ${{ github.ref_name }}'
-          releaseDraft: true
-          prerelease: false
-          uploadUpdaterJson: true
+          subject-path: msi/*.msi
+
+      # latest.json is what installed copies read. Its download link is the one
+      # on the release page, which works once the release is published. The
+      # asset's API URL would count toward GitHub's hourly limit per IP address.
+      - name: Open the draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tag = $env:GITHUB_REF_NAME
+          $msi = Get-Item msi/*.msi
+
+          # A re-run replaces the files in the draft an earlier run left.
+          $release = gh release list --json tagName,isDraft | ConvertFrom-Json | Where-Object tagName -EQ $tag
+          if ($release.isDraft -contains $false) {
+            Write-Output "::error::$tag is already published."
+            exit 1
+          }
+          if (-not $release) {
+            gh release create $tag --draft --target $env:GITHUB_SHA --title "Auricle Copilot $tag" --notes ''
+          }
+
+          # GitHub turns the spaces in a file's name into dots. The part after
+          # the # is a label, which keeps them.
+          gh release upload $tag --clobber "$($msi.FullName)#$($msi.Name)" "$($msi.FullName).sig#$($msi.Name).sig"
+          $asset = $msi.Name.Replace(' ', '.')
+          $assets = (gh release view $tag --json assets | ConvertFrom-Json).assets
+          if ($assets.name -cnotcontains $asset) {
+            Write-Output "::error::The draft release has no $asset."
+            exit 1
+          }
+          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/$asset"
+
+          $update = [ordered]@{ signature = [IO.File]::ReadAllText("$($msi.FullName).sig"); url = $url }
+          [ordered]@{
+            version   = $tag.Substring(1)
+            notes     = ''
+            pub_date  = [DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'")
+            platforms = [ordered]@{ 'windows-x86_64' = $update; 'windows-x86_64-msi' = $update }
+          } | ConvertTo-Json -Depth 3 | Set-Content latest.json
+          gh release upload $tag --clobber latest.json

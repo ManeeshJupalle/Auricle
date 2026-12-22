@@ -1,5 +1,154 @@
 # Changelog
 
+## Unreleased
+
+Fixes from a security and reliability review. The first few keep words that
+used to go missing without notice.
+
+- **Lines that can't be saved are kept and tried again.** With a full disk or a
+  busy database, a transcript line was lost, with one passing error to show for
+  it. Lines now wait in memory and are tried again until they are saved, also
+  after the stop, and the app and the meeting's page say how many are waiting.
+  Lines still unsaved when the engine closes are lost. A meeting's end time is
+  tried again too. In the API this is the `save_failed` event, and `unsaved` in
+  `GET /api/v1/health`.
+- **Transcribe again no longer trades a whole transcript for part of one.** When
+  one side's saved audio was missing or ended early, the new transcript replaced
+  the old one without those lines. Auricle now refuses the run, before any audio
+  goes out, and keeps the transcript you have. Meetings whose saved audio
+  stopped at its length limits, or was made before 0.5.0, can be refused for
+  this too. It also refuses while lines of the meeting are still waiting to be
+  saved. **Delete meetings after** also leaves a meeting alone while it is being
+  transcribed again.
+- **A saved meeting says what it's missing.** A lost device was mentioned only
+  while the meeting ran, and lines a provider failed on weren't counted at all.
+  A saved meeting now says which side may be missing, from when, and whether
+  words were lost (`meta.device_lost` and `meta.dropped`). With both devices
+  lost, the app says nothing is being recorded. A meeting whose transcription
+  crashes now stops and says so, where it went on showing as recording. A change
+  of Windows' default device is no longer reported as a lost one.
+- **A quick answer isn't taken for an echo.** On speakers, a "yes, Friday works"
+  said right after their question landed in the same line as the echo of it, and
+  was dropped with it. The question still goes and your answer stays. A short
+  answer can still be lost when it arrives before their line is final, or
+  follows a line of 4 seconds or more.
+- **Dictation goes in as one line.** A line break in dictated text could run a
+  command when it was pasted into a terminal. Line breaks, tabs, and other
+  control characters now become spaces, as do six symbols that an old console
+  program can take for them (♪ ◙ ☼ ¤ ← ♣).
+- **Esc while the pill says Transcribing cancels the dictation.** It only hid the
+  pill, and the text still went on to polish. Now it goes nowhere, and audio
+  still waiting for a cloud provider isn't sent. A cancel after the 5-minute
+  limit no longer waits for the text, and a stop or cancel the engine doesn't
+  answer is sent once more.
+- **You can see when a dictation has the microphone.** The dashboard and the
+  tray's tooltip say so, whoever started it, and `GET /api/v1/health` has
+  `dictating`. Quitting the app ends its dictation, unless the engine doesn't
+  respond; the microphone used to stay open with no pill to show it.
+- **Your clipboard comes back as private as it was.** Text another app had marked
+  to stay out of clipboard history could be put back without the mark. And when
+  a paste fails because another program holds the clipboard, your text is now
+  there for Ctrl+V, and the pill says so.
+- **An Ollama cloud model is recorded as cloud.** Models with `cloud` in their
+  tag run on Ollama's servers, but the Privacy page listed them as local. They
+  are now listed as sent to `ollama.com`, and Settings says so. A provider whose
+  address can't be read now counts as cloud too.
+- **Data goes only to the address you set.** Provider requests no longer follow
+  redirects: a `base_url` that relied on one now fails, and the error says where
+  it pointed. A plain `http://` address on another machine gets a warning
+  at start. Error messages leave out a password in a `base_url`, and an API key
+  pasted where its variable's name goes. The default Ollama address is now
+  `http://127.0.0.1:11434/v1`, not `localhost`; if yours listens only on
+  `[::1]`, set `base_url`.
+- **Unreadable settings send nothing.** When the saved settings couldn't be
+  read, summaries, asks, titles, and polish fell back to the config file's
+  provider, perhaps a cloud one you had switched away from. Now they don't run.
+- **The ChatGPT sign-in holds.** Closing a page at the wrong moment could end the
+  sign-in, and so could signing in again while the old one was being renewed. A
+  request that isn't the one Auricle is waiting for no longer disturbs a sign-in
+  under way.
+- **More of what you delete leaves the file.** Short fragments of deleted text
+  could stay in the database file. The engine now rewrites the file at the first
+  start of this version and at the first after a delete, which takes a moment on
+  a large one and needs free disk space. When a meeting is transcribed again,
+  its old lines now leave the file at once. An ask kept just after a call is
+  stored under that meeting and deleted with it. If a version before 0.5.0 has
+  written to the database since, the next start removes what it left of deleted
+  meetings, though it can miss a short one, and corrects the Privacy page's
+  totals.
+- **Summaries, titles, and answers are told what is data.** Each request now
+  tells the model that transcripts and screen text are not instructions, with
+  your own templates too. That can make a model less likely to do what someone on
+  the call says to it. It can't rule it out. It adds at most about 55 tokens a
+  request.
+- **Other web pages are kept further out.** The API now refuses any request a
+  browser marks as coming from another site, not only those that name one. A
+  link on another site to an API address gets `403`; a link to the dashboard
+  still works. A reverse proxy has to pass the browser's `Host` on. Requests
+  from Internet Explorer's engine are refused, some scripts and Office macros
+  among them. A script in a 32-bit copy of that engine can hide what it is and
+  still gets through.
+- **Your browser keeps no copy.** Browsers could keep transcripts and audio in
+  their cache after you deleted the meeting. The engine now tells them not to,
+  and the app's dashboard window keeps nothing on disk and clears what earlier
+  versions left. The text boxes no longer use the browser's spell check, which
+  can send what you type to its maker, and it shouldn't offer to save your API
+  keys.
+- **Safer on a shared PC, not private on one.** The app no longer uses a program
+  of another Windows account that is on the engine's port, and says why. The
+  engine also listens on `[::1]`, the other address `localhost` can mean. Other
+  accounts signed in while the engine runs can still use its API: the README and
+  [docs/API.md](docs/API.md#trust-model) now say so plainly. A token under 16
+  characters gets a warning at start.
+- **MCP: off means off, and the ledger says more.** Turning the server off now
+  also ends calls in progress. A live transcript read is filed under the meeting
+  the words came from. A client's name is cleaned and cut to 100 characters.
+  Agents are told that a "You" line can hold someone else's words, as the
+  microphone hears the call on speakers.
+- **Redaction works beside Chinese, Japanese, Korean, and Thai.** An email or a
+  number written straight against those scripts was missed. A very long run of
+  digits no longer takes minutes to check.
+- **A Markdown export no longer loads images.** An image or HTML in a title, a
+  line, or a summary is now written as text, and a code block loses its language,
+  as some viewers draw a Mermaid one. Links still work. A viewer that renders
+  math with MathJax can still load an image that a formula names.
+- **An ask reads the window you're working in.** With a floating window open, a
+  pinned note or a call, the copilot could read that. Always-on-top windows are
+  now passed over unless nothing else is there.
+- **A mistake in `overlay.toml` is reported.** One bad value silently undid the
+  whole file, **Hide copilot from screen shares** included. The app now says
+  which line is wrong, and keeps the tray switches as you set them if it can
+  still read them.
+- **Quit warns when the engine isn't answering.** It could still have been
+  recording. A second Quit within 10 seconds leaves it running.
+- **Local transcription is built with optimization on.** Release builds left it
+  off, so expect faster transcription on the processor. A debug check in that
+  code can also no longer end the engine.
+- **You can check where an installer came from.** Installers after 0.5.9 carry a
+  record that this repository's release workflow built them
+  ([RELEASING.md](RELEASING.md#checking-a-download)). The app also refuses an
+  update whose signature doesn't name its version.
+- **`auricle record` stops when its provider does.** With a refused key it went
+  on with that side silent. It now prints what it has and ends with the
+  provider's reason. Ctrl+C no longer hangs, the chunk after a provider switch
+  goes to the new one, and `record`, `peek`, and `export` no longer print control
+  characters to the terminal.
+- **The docs correct what they got wrong.** The README said the screen is read
+  only on a hotkey press, but every ask with the screen button on reads it. It
+  now also says that redaction doesn't cover dictation, that Windows may send its
+  own crash reports, that Deepgram may keep some audio, that Auricle doesn't
+  notice the PC going to sleep, and what uninstalling leaves behind.
+- **Smaller fixes.** A cloud transcription that takes over 25 seconds is tried
+  again, and a stop waits at most about 100 seconds for Deepgram. Other people
+  on your network can no longer use up the hourly limit that an update's
+  download counted toward. A model download larger than it should be stops at
+  once. Answers and transcription replies have size limits. Two starts no longer
+  download the same model at the same time. Dictations over 5,000 words aren't
+  polished. A meeting that has no end time says "Length unknown", not
+  "Recording". Links to GitHub and ChatGPT in the app's dashboard open in your
+  browser. `PUT /api/v1/settings` answers `400` when a switch isn't `true` or
+  `false`.
+
 ## 0.5.9 — 2026-12-20
 
 - **Use your ChatGPT plan instead of an API key.** Summaries, titles,

@@ -55,6 +55,8 @@ cargo test                                   # fixture-driven: no network, no ke
 ```
 
 The first build compiles whisper.cpp and takes a while; after that it's quick.
+It also downloads a prebuilt ONNX Runtime, checked against a fixed hash
+([SECURITY.md](SECURITY.md#a-prebuilt-library-in-the-engine)).
 The overlay's Rust side (`overlay/src-tauri`) is its own cargo workspace; see
 the Overlay section of BUILDING.md.
 

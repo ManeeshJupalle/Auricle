@@ -1,0 +1,20 @@
+# The app's own commands, by the window that calls them. With this file here
+# Tauri refuses any command it doesn't name, and every window whose capability
+# doesn't list the permission.
+
+[[permission]]
+identifier = "card-commands"
+description = "What the copilot card asks of the Rust side."
+commands.allow = [
+  "ask_stream",
+  "get_health",
+  "get_init",
+  "hide_overlay",
+  "resize_overlay",
+  "dictation_check",
+]
+
+[[permission]]
+identifier = "offer-commands"
+description = "The call offer's two buttons."
+commands.allow = ["offer_answer"]

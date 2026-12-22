@@ -8,6 +8,13 @@
 #   compile against MSVC — verified empirically, see PHASE2 notes.) This
 #   points at a standard LLVM install (`winget install LLVM.LLVM`); a
 #   per-user `pip install libclang` wheel's native/ dir works too.
+# - CMAKE_*_FLAGS_RELEASE: CMake's own Release flags for MSVC. In a release
+#   build the cmake crate replaces them with a set that has no /O2 and no
+#   NDEBUG; whisper-rs-sys forwards CMAKE_*, and what is set here is kept.
+#   Its build script doesn't watch them: after a change, run
+#   `cargo clean --release -p whisper-rs-sys`.
 [env]
 CMAKE = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
 LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
+CMAKE_C_FLAGS_RELEASE = '/MD /O2 /Ob2 /DNDEBUG'
+CMAKE_CXX_FLAGS_RELEASE = '/MD /O2 /Ob2 /DNDEBUG'

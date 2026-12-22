@@ -114,7 +114,8 @@ async fn ollama_models(base_url: &str) -> OllamaModels {
     let Ok(resp) = client.get(format!("{base_url}/models")).send().await else {
         return OllamaModels::NotAnswering;
     };
-    match resp.json::<List>().await {
+    let body = chat::read_body(resp).await.unwrap_or_default();
+    match serde_json::from_slice::<List>(&body) {
         Ok(list) => OllamaModels::Listed(list.data.into_iter().map(|m| m.id).collect()),
         Err(_) => OllamaModels::Unreadable,
     }
@@ -146,14 +147,8 @@ async fn ollama_gpu_percent(base_url: &str, model: &str) -> Option<u8> {
     }
     let root = base_url.strip_suffix("/v1").unwrap_or(base_url);
     let client = chat::client_builder(base_url).build().ok()?;
-    let running: Running = client
-        .get(format!("{root}/api/ps"))
-        .send()
-        .await
-        .ok()?
-        .json()
-        .await
-        .ok()?;
+    let resp = client.get(format!("{root}/api/ps")).send().await.ok()?;
+    let running: Running = serde_json::from_slice(&chat::read_body(resp).await.ok()?).ok()?;
     let loaded = running
         .models
         .into_iter()
@@ -177,9 +172,7 @@ pub async fn ollama_status(cfg: &Config) -> LlmProviderStatus {
         OllamaModels::Listed(listed) if !ollama_has_model(&listed, model) => {
             (false, chat::ollama_model_missing(model))
         }
-        OllamaModels::Listed(_) | OllamaModels::Unreadable => {
-            (true, format!("local endpoint {base_url}"))
-        }
+        OllamaModels::Listed(_) | OllamaModels::Unreadable => (true, ollama_endpoint(base_url)),
     };
     let gpu_percent = if ready {
         tokio::time::timeout(OLLAMA_CHECK_TIMEOUT, ollama_gpu_percent(base_url, model))
@@ -196,6 +189,11 @@ pub async fn ollama_status(cfg: &Config) -> LlmProviderStatus {
         detail,
         gpu_percent,
     }
+}
+
+fn ollama_endpoint(base_url: &str) -> String {
+    let base_url = auricle_core::without_credentials(base_url);
+    format!("local endpoint {base_url}")
 }
 
 /// How long asking Groq for its models may take. Settings waits on it.
@@ -244,16 +242,13 @@ pub async fn groq_chat_models(base_url: &str, api_key: &str) -> Result<Vec<Strin
         .map_err(|e| failed(chat::http_error(&e)))?;
     let status = resp.status();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        let head: String = body.chars().take(300).collect();
+        let head: String = chat::error_text(resp).await.chars().take(300).collect();
         return Err(failed(format!("HTTP {status}: {head}")));
     }
-    let list: List = resp.json().await.map_err(|e| {
-        failed(format!(
-            "the list could not be read: {}",
-            chat::http_error(&e)
-        ))
-    })?;
+    let list: List = chat::read_body(resp)
+        .await
+        .and_then(|body| serde_json::from_slice(&body).map_err(|e| e.to_string()))
+        .map_err(|e| failed(format!("the list could not be read: {e}")))?;
     let text = |modalities: &[String]| modalities.iter().any(|m| m == "text");
     let mut ids: Vec<String> = list
         .data
@@ -271,27 +266,32 @@ pub async fn groq_chat_models(base_url: &str, api_key: &str) -> Result<Vec<Strin
     Ok(ids)
 }
 
+/// The config keys that name the variables holding the API keys.
+const GROQ_KEY_ENV: &str = "llm.groq.api_key_env";
+const OPENAI_KEY_ENV: &str = "llm.openai-compat.api_key_env";
+
 /// Readiness without construction or network: key presence only. Ollama has
 /// no key, so it is always ready here; [`ollama_status`] asks it.
 pub fn llm_provider_statuses(cfg: &Config) -> Vec<LlmProviderStatus> {
-    let key_status = |var: &str| {
+    let key_status = |key: &str, var: &str| {
+        let shown = auricle_core::env_name_shown(key, var);
         if auricle_core::secret_present(var) {
-            (true, format!("key present ({var})"))
+            (true, format!("key present ({shown})"))
         } else {
             (
                 false,
-                format!("{var} not set (environment or credential store)"),
+                format!("{shown} not set (environment or credential store)"),
             )
         }
     };
-    let groq = key_status(&cfg.llm.groq.api_key_env);
-    let openai = key_status(&cfg.llm.openai_compat.api_key_env);
+    let groq = key_status(GROQ_KEY_ENV, &cfg.llm.groq.api_key_env);
+    let openai = key_status(OPENAI_KEY_ENV, &cfg.llm.openai_compat.api_key_env);
     vec![
         LlmProviderStatus {
             id: "ollama",
             model: cfg.llm.ollama.model.clone(),
             ready: true,
-            detail: format!("local endpoint {}", cfg.llm.ollama.base_url),
+            detail: ollama_endpoint(&cfg.llm.ollama.base_url),
             gpu_percent: None,
         },
         LlmProviderStatus {
@@ -347,7 +347,7 @@ pub fn create_llm_provider(id: &str, cfg: &Config) -> Result<Arc<dyn LlmProvider
             let key = auricle_core::secret_lookup(&cfg.llm.groq.api_key_env).ok_or_else(|| {
                 Error::Config(format!(
                     "groq LLM key {} is not set (environment or credential store)",
-                    cfg.llm.groq.api_key_env
+                    auricle_core::env_name_shown(GROQ_KEY_ENV, &cfg.llm.groq.api_key_env)
                 ))
             })?;
             Ok(Arc::new(OpenAiChatProvider::new(
@@ -362,7 +362,10 @@ pub fn create_llm_provider(id: &str, cfg: &Config) -> Result<Arc<dyn LlmProvider
                 || {
                     Error::Config(format!(
                         "openai-compat LLM key {} is not set (environment or credential store)",
-                        cfg.llm.openai_compat.api_key_env
+                        auricle_core::env_name_shown(
+                            OPENAI_KEY_ENV,
+                            &cfg.llm.openai_compat.api_key_env
+                        )
                     ))
                 },
             )?;
@@ -415,6 +418,26 @@ mod tests {
 
         let err = create_llm_provider("groq", &cfg).map(|_| ()).unwrap_err();
         assert!(err.to_string().contains("AURICLE_TEST_NO_KEY_LLM"), "{err}");
+    }
+
+    #[test]
+    fn a_key_pasted_where_its_name_goes_is_never_printed() {
+        let pasted = "gsk_Ab3dEfGh1jKlMnOpQrStUvWxYz";
+        let mut cfg = Config::default();
+        cfg.llm.groq.api_key_env = pasted.to_string();
+        cfg.llm.openai_compat.api_key_env = pasted.to_string();
+
+        let mut said: Vec<String> = llm_provider_statuses(&cfg)
+            .into_iter()
+            .map(|s| s.detail)
+            .collect();
+        for id in ["groq", "openai-compat"] {
+            let err = create_llm_provider(id, &cfg).map(|_| ()).unwrap_err();
+            said.push(err.to_string());
+        }
+        let said = said.join("\n");
+        assert!(!said.contains(pasted), "{said}");
+        assert_eq!(said.matches("llm.groq.api_key_env").count(), 2, "{said}");
     }
 
     #[test]

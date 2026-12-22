@@ -18,17 +18,25 @@ use crate::hallucination::{is_hallucination, is_low_energy, is_noise_annotation}
 use crate::language::batch_language;
 use crate::queue::{SharedQueue, ShedReporter};
 use crate::repetition::collapse_repetition;
-use crate::{http_error, SessionCfg, SttDrops, SttKind, SttProvider, SttSession};
+use crate::{
+    cut_text, http_error, SessionCfg, SttDrops, SttKind, SttProvider, SttSession, MAX_TEXT_BYTES,
+};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Bounds the upload plus the wait for headers, then each body read. A chunk
+/// Bounds one whole attempt, from connecting to the end of the reply. A chunk
 /// is at most ~5 s of audio, so a healthy provider answers in seconds; any
-/// longer and the worker should retry rather than sit on a dead socket while
-/// finals shed behind it.
-const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// longer and the worker should retry rather than sit on a dead socket, or one
+/// that trickles, while finals shed behind it. Every attempt together stays
+/// inside the two minutes the engine gives a stop, so a stalled final fails with
+/// its reason rather than being abandoned.
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(25);
 /// The same for a server on this machine, which may load its model on the
 /// first request.
-const LOCAL_READ_TIMEOUT: Duration = Duration::from_secs(300);
+const LOCAL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(300);
+/// Most of a reply held in memory. A real one is a few KB.
+const MAX_REPLY_BYTES: usize = 1 << 20;
+/// The same for an error's body, only searched for one word.
+const MAX_ERROR_BYTES: usize = 64 << 10;
 const MAX_ATTEMPTS: u32 = 4;
 const BASE_BACKOFF_MS: u64 = 500;
 /// Ceiling on a single 429 wait, even when the server advises longer.
@@ -36,6 +44,8 @@ const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(60);
 /// After any 429, interim uploads are shed for this long so remaining
 /// quota goes to finals (the transcript).
 const RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(30);
+/// How often to look for shed chunks while one upload is under way.
+const SHED_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 // ---------- wire types (derived from fixtures/groq/*.json) ----------
 
@@ -84,8 +94,10 @@ impl OpenAiBatchProvider {
         model: &str,
     ) -> Result<Self> {
         let api_key = auricle_core::secret_lookup(api_key_env).ok_or_else(|| {
+            let key = format!("stt.{id}.api_key_env");
+            let shown = auricle_core::env_name_shown(&key, api_key_env);
             Error::Stt(format!(
-                "{id} API key {api_key_env} is not set (environment or credential store)"
+                "{id} API key {shown} is not set (environment or credential store)"
             ))
         })?;
         Ok(Self::with_key(id, api_key, base_url, model))
@@ -98,22 +110,23 @@ impl OpenAiBatchProvider {
             api_key,
             base_url: base_url.trim_end_matches('/').to_string(),
             model: model.to_string(),
-            client: http_client(read_timeout(base_url), base_url),
+            client: http_client(attempt_timeout(base_url), base_url),
         }
     }
 }
 
-fn read_timeout(base_url: &str) -> Duration {
+fn attempt_timeout(base_url: &str) -> Duration {
     if auricle_core::is_loopback_url(base_url) {
-        LOCAL_READ_TIMEOUT
+        LOCAL_ATTEMPT_TIMEOUT
     } else {
-        READ_TIMEOUT
+        ATTEMPT_TIMEOUT
     }
 }
 
 /// A local server is reached directly: reqwest would otherwise send it to the
 /// Windows proxy or `HTTP_PROXY`, which exempt only the hosts they list.
-fn http_client(read_timeout: Duration, base_url: &str) -> reqwest::Client {
+/// Redirects are not followed: only the configured host may be contacted.
+fn http_client(attempt_timeout: Duration, base_url: &str) -> reqwest::Client {
     let builder = reqwest::Client::builder();
     let builder = if auricle_core::is_loopback_url(base_url) {
         builder.no_proxy()
@@ -122,7 +135,8 @@ fn http_client(read_timeout: Duration, base_url: &str) -> reqwest::Client {
     };
     builder
         .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(read_timeout)
+        .timeout(attempt_timeout)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("building http client")
 }
@@ -179,16 +193,16 @@ impl SttSession for BatchSession {
 
     async fn finish(&mut self) -> Result<Vec<Segment>> {
         self.shared.close();
-        if let Some(worker) = self.worker.take() {
-            worker
-                .await
-                .map_err(|e| Error::Stt(format!("batch worker panicked: {e}")))?;
+        if let Some(worker) = self.worker.as_mut() {
+            let ended = worker.await;
+            self.worker = None;
+            ended.map_err(|e| Error::Stt(format!("batch worker panicked: {e}")))?;
         }
         Ok(self.shared.finals.lock().unwrap().clone())
     }
 
     fn drops(&self) -> SttDrops {
-        self.shared.dropped.totals()
+        self.shared.drops()
     }
 
     fn backlog(&self) -> usize {
@@ -196,10 +210,10 @@ impl SttSession for BatchSession {
     }
 }
 
-/// A session dropped without `finish` (a start that failed after opening it,
-/// or a cancel) must not leave its worker parked forever, nor upload what it
-/// still holds: nobody is left to read the text, and a cancel means none of it
-/// goes. A worker `finish` took is left to wind down on its own.
+/// A session dropped before `finish` came back (a start that failed after
+/// opening it, or a cancel) must not leave its worker parked forever, nor
+/// upload what it still holds: nobody is left to read the text, and a cancel
+/// means none of it goes.
 impl Drop for BatchSession {
     fn drop(&mut self) {
         self.shared.close();
@@ -250,17 +264,31 @@ async fn worker_loop(
         }
 
         let mut saw_429 = false;
-        let outcome = transcribe_chunk(
-            &client,
-            &endpoint,
-            &api_key,
-            &model,
-            language.as_deref(),
-            &chunk,
-            &mut verbose,
-            &mut saw_429,
-        )
-        .await;
+        let outcome = {
+            let transcribing = transcribe_chunk(
+                &client,
+                &endpoint,
+                &api_key,
+                &model,
+                language.as_deref(),
+                &chunk,
+                &mut verbose,
+                &mut saw_429,
+            );
+            tokio::pin!(transcribing);
+            loop {
+                tokio::select! {
+                    outcome = &mut transcribing => break outcome,
+                    // Retries can hold this for minutes, with finals shedding
+                    // behind it the whole time.
+                    () = tokio::time::sleep(SHED_CHECK_INTERVAL) => {
+                        if let Some(notice) = shed.poll(&shared.dropped) {
+                            let _ = tx.send(notice);
+                        }
+                    }
+                }
+            }
+        };
         if saw_429 {
             rate_limited_until = Some(Instant::now() + RATE_LIMIT_COOLDOWN);
         }
@@ -289,11 +317,13 @@ async fn worker_loop(
             }
             Ok(None) => {} // empty, non-speech, or an interim given up on
             Err(ChunkError::Failed(e)) => {
+                shared.dropped.failed(chunk.kind);
                 let _ = tx.send(SttEvent::Error(e.to_string()));
             }
             // Every later chunk would be refused too. Ending the worker ends
             // the session's events, which the engine reads as transcription
-            // having stopped, instead of a meeting that saves nothing.
+            // having stopped, instead of a meeting that saves nothing. This
+            // chunk stays in hand, and is counted with the ones queued.
             Err(ChunkError::Refused(message)) => {
                 let _ = tx.send(SttEvent::Error(message));
                 break;
@@ -322,7 +352,34 @@ fn refuses_every_chunk(status: reqwest::StatusCode) -> bool {
     matches!(status.as_u16(), 401..=404)
 }
 
-/// Upload one chunk with retry on 429/5xx (other 4xx fail fast). On 429 the
+/// The whole body, or `None` once it passes `limit`: a reply that never ends
+/// would otherwise fill the engine's memory.
+async fn read_capped(
+    mut resp: reqwest::Response,
+    limit: usize,
+) -> reqwest::Result<Option<Vec<u8>>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if body.len() + chunk.len() > limit {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(body))
+}
+
+/// Scheme and host a redirect points at, to name in the error.
+fn redirect_target(resp: &reqwest::Response) -> Option<String> {
+    if !resp.status().is_redirection() {
+        return None;
+    }
+    let location = resp.headers().get(reqwest::header::LOCATION)?;
+    let target = resp.url().join(location.to_str().ok()?).ok()?;
+    Some(target.origin().ascii_serialization())
+}
+
+/// Upload one chunk with retry on 429/5xx and on a connection that fails or
+/// runs out of time, reply included (other 4xx fail fast). On 429 the
 /// wait honors the server's own timing (`retry-after`, or Groq's
 /// `x-ratelimit-reset-*` durations) instead of the fixed backoff — the
 /// fixed 0.5–3 s ladder retries far inside the rate-limit window and used
@@ -347,6 +404,7 @@ async fn transcribe_chunk(
 ) -> std::result::Result<Option<String>, ChunkError> {
     let wav = encode_wav_16bit(&chunk.samples, chunk.sample_rate_hz)?;
     let low_energy = is_low_energy(&chunk.samples, chunk.sample_rate_hz);
+    let shown = auricle_core::without_credentials(endpoint);
 
     let mut attempt = 0u32;
     loop {
@@ -375,21 +433,40 @@ async fn transcribe_chunk(
             .await;
 
         let (retryable_error, server_wait) = match outcome {
+            Ok(resp) if resp.status().is_success() => {
+                match read_capped(resp, MAX_REPLY_BYTES).await {
+                    Ok(Some(body)) => {
+                        let body = serde_json::from_slice(&body)
+                            .map_err(|e| Error::Stt(format!("parsing transcription: {e}")))?;
+                        return Ok(spoken_text(body, low_energy));
+                    }
+                    Ok(None) => {
+                        return Err(Error::Stt(format!(
+                            "{shown} sent a transcription over {MAX_REPLY_BYTES} bytes"
+                        ))
+                        .into())
+                    }
+                    Err(e) => (format!("reading transcription: {}", http_error(&e)), None),
+                }
+            }
             Ok(resp) => {
                 let status = resp.status();
-                if status.is_success() {
-                    let body: BatchTranscription = resp.json().await.map_err(|e| {
-                        Error::Stt(format!("parsing transcription: {}", http_error(&e)))
-                    })?;
-                    return Ok(spoken_text(body, low_energy));
-                }
                 let retryable = status.as_u16() == 429 || status.is_server_error();
-                let detail = format!("HTTP {status} from {endpoint}");
+                let mut detail = format!("HTTP {status} from {shown}");
+                if let Some(target) = redirect_target(&resp) {
+                    detail.push_str(&format!(
+                        ", which redirects to {target}; redirects are not followed, \
+                         so set base_url to the final address"
+                    ));
+                }
                 if !retryable {
                     // gpt-4o-transcribe and friends accept only plain `json`.
                     let refused_format = *verbose
-                        && resp.text().await.is_ok_and(|b| {
-                            b.contains("response_format") || b.contains("verbose_json")
+                        && read_capped(resp, MAX_ERROR_BYTES).await.is_ok_and(|b| {
+                            b.is_some_and(|b| {
+                                let b = String::from_utf8_lossy(&b);
+                                b.contains("response_format") || b.contains("verbose_json")
+                            })
                         });
                     if refused_format {
                         *verbose = false;
@@ -430,21 +507,27 @@ async fn transcribe_chunk(
 
 /// The transcript text worth keeping, if any. Per-segment when the provider
 /// sent segments, so a stock phrase tacked onto real speech goes without
-/// taking the speech with it.
+/// taking the speech with it. Cut to [`MAX_TEXT_BYTES`] before anything looks
+/// at it.
 fn spoken_text(body: BatchTranscription, low_energy: bool) -> Option<String> {
+    let text = cut_text(body.text.trim(), MAX_TEXT_BYTES);
     if body.segments.is_empty() {
-        return is_spoken(&body.text, low_energy, None).then(|| body.text.trim().to_string());
+        return is_spoken(text, low_energy, None).then(|| text.to_string());
     }
+    let mut room = MAX_TEXT_BYTES;
     let kept: Vec<&str> = body
         .segments
         .iter()
-        .filter(|s| is_spoken(&s.text, low_energy, s.no_speech_prob))
-        .map(|s| s.text.trim())
+        .filter_map(|s| {
+            let text = cut_text(s.text.trim(), room);
+            room -= text.len();
+            is_spoken(text, low_energy, s.no_speech_prob).then_some(text)
+        })
         .collect();
     if kept.is_empty() {
         None
     } else if kept.len() == body.segments.len() {
-        Some(body.text.trim().to_string())
+        Some(text.to_string())
     } else {
         Some(kept.join(" "))
     }
@@ -491,12 +574,8 @@ fn parse_reset_duration(s: &str) -> Option<Duration> {
         None if rest.is_empty() => 0.0,
         None => rest.parse::<f64>().ok()?,
     };
-    let total = mins * 60.0 + secs;
-    if total.is_finite() && total >= 0.0 {
-        Some(Duration::from_secs_f64(total))
-    } else {
-        None
-    }
+    // None for a negative wait, or one too long for a `Duration`.
+    Duration::try_from_secs_f64(mins * 60.0 + secs).ok()
 }
 
 /// Exponential backoff with jitter; jitter comes from the clock's
@@ -567,8 +646,8 @@ mod tests {
         }
     }
 
-    /// First request hangs far past the client's read timeout; the retry
-    /// gets a real answer.
+    /// First request hangs far past the attempt's timeout; the retry gets a
+    /// real answer.
     struct StallsOnce(std::sync::atomic::AtomicU32);
 
     impl Respond for StallsOnce {
@@ -612,6 +691,131 @@ mod tests {
             other => panic!("expected the retried final, got {other:?}"),
         }
         session.finish().await.unwrap();
+    }
+
+    async fn next_event(session: &mut Box<dyn SttSession>) -> Option<SttEvent> {
+        tokio::time::timeout(Duration::from_secs(20), session.next_event())
+            .await
+            .expect("no event within 20 s")
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_trickles_times_out_and_the_retry_keeps_the_final() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            // Headers at once, then a byte well inside any per-read timeout.
+            let (mut slow, _) = listener.accept().unwrap();
+            std::thread::spawn(move || {
+                let _ = slow.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 5000\r\n\r\n");
+                while slow.write_all(b" ").is_ok() {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            });
+
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            while socket.read(&mut [0u8; 65_536]).is_ok_and(|n| n > 0) {}
+            let _ = socket.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-length: 16\r\nconnection: close\r\n\r\n\
+                  {\"text\":\"hello\"}",
+            );
+        });
+
+        let mut provider = OpenAiBatchProvider::with_key("openai-compat", "k".into(), &url, "m");
+        provider.client = http_client(Duration::from_secs(2), &url);
+        let mut session = provider
+            .start_session(&SessionCfg {
+                session_id: "t".to_string(),
+                language: "en".to_string(),
+            })
+            .await
+            .unwrap();
+        session.feed(final_chunk()).await.unwrap();
+
+        match next_event(&mut session).await {
+            Some(SttEvent::Final(seg)) => assert_eq!(seg.text, "hello"),
+            other => panic!("expected the retried final, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn shedding_behind_a_stuck_upload_is_reported_while_it_is_stuck() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+            .mount(&server)
+            .await;
+        let mut session = session_on(&server, "en").await;
+        session.feed(final_chunk()).await.unwrap();
+        while server.received_requests().await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for _ in 0..crate::queue::QUEUE_CAP + 3 {
+            session.feed(final_chunk()).await.unwrap();
+        }
+
+        match next_event(&mut session).await {
+            Some(SttEvent::Error(e)) => assert!(e.contains("3 final(s) lost"), "{e}"),
+            other => panic!("expected a shed notice, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_refused_and_its_target_never_contacted() {
+        let elsewhere = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"text": "x"})),
+            )
+            .mount(&elsewhere)
+            .await;
+        for status in [302, 307, 308] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .insert_header("location", format!("{}/v1/moved", elsewhere.uri())),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let mut session = session_on(&server, "en").await;
+            session.feed(final_chunk()).await.unwrap();
+
+            match next_event(&mut session).await {
+                Some(SttEvent::Error(e)) => {
+                    assert!(e.contains(&status.to_string()), "{e}");
+                    assert!(e.contains(&elsewhere.uri()), "names the target: {e}");
+                }
+                other => panic!("expected an error, got {other:?}"),
+            }
+        }
+        assert!(elsewhere.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_oversized_reply_is_an_error_not_a_transcript() {
+        let server = MockServer::start().await;
+        let padding = " ".repeat(MAX_REPLY_BYTES);
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(format!("{{\"text\":\"x\"}}{padding}")),
+            )
+            .expect(1) // sending the audio again would only draw the same
+            .mount(&server)
+            .await;
+        let mut session = session_on(&server, "en").await;
+        session.feed(final_chunk()).await.unwrap();
+
+        match next_event(&mut session).await {
+            Some(SttEvent::Error(e)) => assert!(e.contains("bytes"), "{e}"),
+            other => panic!("expected an error, got {other:?}"),
+        }
+        assert_eq!(session.drops().finals, 1, "its words are lost");
     }
 
     /// Plays `first` for the opening `n` requests, then answers with text.
@@ -723,6 +927,60 @@ mod tests {
             errors[0]
         );
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        let _ = session.finish().await;
+        assert_eq!(session.drops().finals, 3, "none of them has a transcript");
+    }
+
+    #[tokio::test]
+    async fn finals_left_when_a_stop_is_abandoned_are_on_record_as_lost() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+            .mount(&server)
+            .await;
+        let mut session = session_on(&server, "en").await;
+        for _ in 0..3 {
+            session.feed(final_chunk()).await.unwrap();
+        }
+
+        let finished = tokio::time::timeout(Duration::from_millis(300), session.finish()).await;
+        assert!(finished.is_err(), "still uploading");
+        let lost = SttDrops {
+            chunks: 3,
+            finals: 3,
+        };
+        assert_eq!(session.drops(), lost);
+    }
+
+    #[tokio::test]
+    async fn a_password_in_the_base_url_is_not_in_the_error() {
+        let refused = ResponseTemplate::new(401);
+        let oversized = ResponseTemplate::new(200).set_body_string(" ".repeat(MAX_REPLY_BYTES + 1));
+        for reply in [refused, oversized] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(reply)
+                .mount(&server)
+                .await;
+            let host = server.address().to_string();
+            let url = format!("http://user:hunter2@{host}/v1");
+            let mut session = OpenAiBatchProvider::with_key("openai-compat", "k".into(), &url, "m")
+                .start_session(&SessionCfg {
+                    session_id: "t".to_string(),
+                    language: "en".to_string(),
+                })
+                .await
+                .unwrap();
+            session.feed(final_chunk()).await.unwrap();
+
+            match next_event(&mut session).await {
+                Some(SttEvent::Error(e)) => {
+                    assert!(e.contains(&host), "names the server: {e}");
+                    assert!(!e.contains("hunter2") && !e.contains("user"), "{e}");
+                }
+                other => panic!("expected an error, got {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]
@@ -801,6 +1059,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_request_names_only_the_host() {
+        // What is left of https://user:12/hunter2@host/v1#hunter2 once parsed.
+        let url = "http://127.0.0.1:12/hunter2@host/v1#hunter2";
+        let client = http_client(Duration::from_secs(30), url);
+        let error = client.post(url).send().await.unwrap_err();
+
+        let message = http_error(&error);
+        assert!(message.contains("http://127.0.0.1:12"), "{message}");
+        assert!(!message.contains("hunter2"), "{message}");
+    }
+
+    #[tokio::test]
     async fn dropping_an_unfinished_session_ends_its_worker() {
         let shared = Arc::new(SharedQueue::new());
         let (tx, rx) = mpsc::unbounded_channel();
@@ -864,6 +1134,39 @@ mod tests {
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
+    #[tokio::test]
+    async fn a_session_dropped_while_finishing_sends_no_more_audio() {
+        let server = MockServer::start().await;
+        // Fails, so the upload under way would be tried again.
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503).set_delay(Duration::from_millis(300)))
+            .mount(&server)
+            .await;
+        let mut session = session_on(&server, "en").await;
+        for _ in 0..3 {
+            session.feed(final_chunk()).await.unwrap();
+        }
+
+        let finished = tokio::time::timeout(Duration::from_millis(150), session.finish()).await;
+        assert!(finished.is_err(), "still uploading");
+        // A cancel that comes while the stop waits for the text.
+        drop(session);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(server.received_requests().await.unwrap().len() <= 1);
+    }
+
+    #[test]
+    fn text_past_the_limit_is_cut_on_a_character() {
+        let long = "é".repeat(MAX_TEXT_BYTES);
+        let text = spoken_text(body(&long, &[]), false).unwrap();
+        assert_eq!(text.len(), MAX_TEXT_BYTES);
+
+        // By segment too, whose total is what the limit is about.
+        let segments = [(long.as_str(), None), (" more", None)];
+        let text = spoken_text(body(&long, &segments), false).unwrap();
+        assert_eq!(text.len(), MAX_TEXT_BYTES);
+    }
+
     #[test]
     fn stock_phrase_needs_evidence_and_only_that_segment_goes() {
         let text = " We ship Friday. Thank you.";
@@ -914,8 +1217,21 @@ mod tests {
 
     #[test]
     fn a_server_on_this_machine_gets_time_to_load_its_model() {
-        assert_eq!(read_timeout("http://localhost:8080/v1"), LOCAL_READ_TIMEOUT);
-        assert_eq!(read_timeout("https://api.groq.com/openai/v1"), READ_TIMEOUT);
+        assert_eq!(
+            attempt_timeout("http://localhost:8080/v1"),
+            LOCAL_ATTEMPT_TIMEOUT
+        );
+        assert_eq!(
+            attempt_timeout("https://api.groq.com/openai/v1"),
+            ATTEMPT_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn a_stalled_final_fails_before_a_stop_is_abandoned() {
+        let waits: Duration = (1..MAX_ATTEMPTS).map(backoff_with_jitter).sum();
+        let longest = ATTEMPT_TIMEOUT * MAX_ATTEMPTS + waits;
+        assert!(longest < Duration::from_secs(110), "{longest:?}");
     }
 
     #[test]
@@ -953,6 +1269,8 @@ mod tests {
         assert_eq!(parse_reset_duration("2m"), Some(Duration::from_secs(120)));
         assert_eq!(parse_reset_duration("garbage"), None);
         assert_eq!(parse_reset_duration("-3s"), None);
+        assert_eq!(parse_reset_duration("1e20s"), None, "past any Duration");
+        assert_eq!(parse_reset_duration("infm"), None);
     }
 
     #[test]

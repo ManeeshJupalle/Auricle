@@ -1,12 +1,19 @@
 import { create } from 'zustand';
 import type {
+  DeviceLost,
   Health,
   SegmentInfo,
   SessionDetail,
   TranscriptionStopped,
   WsEvent,
 } from './types';
-import { retranscribedLine, transcriptionStoppedLine, type Retranscribed } from './words';
+import {
+  deviceLostLine,
+  retranscribedLine,
+  transcriptionStoppedLine,
+  unsavedLine,
+  type Retranscribed,
+} from './words';
 
 // Normalized transcript state, two layers:
 //
@@ -52,6 +59,8 @@ interface AuricleState {
   sessionTitle: string | null;
   sessionProvider: string | null;
   liveStartedAtMs: number | null;
+  /** A dictation has the mic, whoever started it. The engine is idle meanwhile. */
+  dictating: boolean;
 
   order: string[];
   rows: Record<string, Row>;
@@ -61,10 +70,16 @@ interface AuricleState {
 
   vu: Record<string, number>;
   latencyMs: number | null;
-  deviceLost: string | null;
+  /** The live meeting's lost devices, by channel. */
+  deviceLost: Record<string, DeviceLost>;
   lastError: string | null;
   /** The live meeting's transcription stopped by itself. */
   transcriptionStopped: TranscriptionStopped | null;
+  /**
+   * Lines the engine has not managed to save, by session. A new meeting doesn't
+   * clear it: they are missing from the one before until the engine says 0.
+   */
+  unsaved: Record<string, number>;
   /** Transient status line, e.g. a first-run model download blocking start. */
   notice: string | null;
   /**
@@ -223,17 +238,28 @@ export function liveStatus(s: AuricleState): string {
   return [
     s.conn === 'reconnecting' && 'Connection lost, reconnecting.',
     engine,
+    s.dictating && 'Dictation is using your microphone.',
     s.notice,
-    // No figure: one changing every second would talk over everything else.
+    // No figure here or for the unsaved lines: one that keeps changing would
+    // talk over everything else.
     s.retranscribing && 'Transcribing a saved meeting again.',
     s.retranscribed && retranscribedLine(s.retranscribed),
-    s.activeSession && s.deviceLost && `Audio device lost: ${s.deviceLost}.`,
+    s.activeSession && Object.keys(s.deviceLost).length > 0 && deviceLostLine(s.deviceLost),
     s.activeSession && s.transcriptionStopped && transcriptionStoppedLine(s.transcriptionStopped),
+    s.activeSession && s.unsaved[s.activeSession] > 0 && unsavedLine(),
     s.activeSession && s.lastError && `Error: ${s.lastError}.`,
   ]
     .filter(Boolean)
     .join(' ');
 }
+
+/**
+ * Changes when a meeting's stored form may have, whatever else is being
+ * recorded, and whoever has it open then rereads it. Null for the live
+ * meeting, whose page reads the socket.
+ */
+export const storedVersion = (s: AuricleState, session: string): number | null =>
+  s.activeSession === session ? null : s.sessionsVersion;
 
 export const useAuricle = create<AuricleState>((set, get) => ({
   conn: 'connecting',
@@ -242,6 +268,7 @@ export const useAuricle = create<AuricleState>((set, get) => ({
   sessionTitle: null,
   sessionProvider: null,
   liveStartedAtMs: null,
+  dictating: false,
   order: [],
   rows: {},
   partialRowByChannel: {},
@@ -249,9 +276,10 @@ export const useAuricle = create<AuricleState>((set, get) => ({
   turns: {},
   vu: {},
   latencyMs: null,
-  deviceLost: null,
+  deviceLost: {},
   lastError: null,
   transcriptionStopped: null,
+  unsaved: {},
   notice: null,
   download: null,
   downloadFor: null,
@@ -392,6 +420,7 @@ export const useAuricle = create<AuricleState>((set, get) => ({
         break;
       case 'dictation_started':
       case 'dictation_stopped':
+        set({ dictating: ev.type === 'dictation_started' });
         // A first dictation downloads the model as a first meeting would,
         // but the session events that clear the notice never come for it.
         if (get().downloadFor === ev.id) {
@@ -441,8 +470,22 @@ export const useAuricle = create<AuricleState>((set, get) => ({
         // Currently: the post-stop auto-title landed.
         set({ sessionsVersion: get().sessionsVersion + 1 });
         break;
-      case 'device_lost':
-        set({ deviceLost: `${ev.channel}: ${ev.message}` });
+      case 'device_lost': {
+        // The event carries no time, so this is when we heard of it.
+        const { deviceLost, liveStartedAtMs } = get();
+        const at_ms = liveStartedAtMs === null ? 0 : Math.max(0, Date.now() - liveStartedAtMs);
+        set({ deviceLost: { ...deviceLost, [ev.channel]: { at_ms, message: ev.message } } });
+        break;
+      }
+      case 'save_failed':
+        set({
+          unsaved: { ...get().unsaved, [ev.session]: ev.unsaved },
+          // Saved after all once the meeting was over: whoever has it open
+          // rereads it. The live meeting's page has every line already.
+          sessionsVersion:
+            get().sessionsVersion +
+            (ev.unsaved === 0 && ev.session !== get().activeSession ? 1 : 0),
+        });
         break;
       case 'transcription_stopped':
         set({
@@ -501,11 +544,14 @@ export const useAuricle = create<AuricleState>((set, get) => ({
       set({
         engineState: health.state,
         activeSession: health.active_session,
+        dictating: health.dictating,
         retranscribing: health.retranscribing && {
           session: health.retranscribing.session,
           doneMs: health.retranscribing.done_ms,
           totalMs: health.retranscribing.total_ms,
         },
+        // Told only when it changes, so a count missed meanwhile would stay.
+        unsaved: health.unsaved ?? get().unsaved,
         sessionsVersion: get().sessionsVersion + 1,
       });
       if (detail) {
@@ -516,6 +562,10 @@ export const useAuricle = create<AuricleState>((set, get) => ({
           // A meeting going on as audio only says so after a reload too.
           transcriptionStopped:
             (detail.meta['transcription_stopped'] as TranscriptionStopped | undefined) ?? null,
+          deviceLost: {
+            ...get().deviceLost,
+            ...(detail.meta['device_lost'] as Record<string, DeviceLost> | undefined),
+          },
         });
         get().loadFinals(detail.transcript);
       }
@@ -536,7 +586,7 @@ export const useAuricle = create<AuricleState>((set, get) => ({
       turns: {},
       vu: {},
       latencyMs: null,
-      deviceLost: null,
+      deviceLost: {},
       lastError: null,
       transcriptionStopped: null,
       notice: null,

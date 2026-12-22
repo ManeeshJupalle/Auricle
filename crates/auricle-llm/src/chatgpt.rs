@@ -24,12 +24,16 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(not(test))]
+use auricle_core::{secret_lookup, secret_set};
 use auricle_core::{ChatGptConfig, Error, Result};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::chat::{client_builder, http_error};
+use crate::chat::{client_builder, error_text, http_error, read_body};
+#[cfg(test)]
+use tests::{secret_lookup, secret_set};
 
 /// What OpenAI calls the API these tokens are for. Sent as `resource` on
 /// every token request whatever `base_url` says: the tests point that at a
@@ -84,12 +88,12 @@ impl Stored {
 }
 
 fn load(cfg: &ChatGptConfig) -> Option<Stored> {
-    auricle_core::secret_lookup(&cfg.credential_name).and_then(|s| serde_json::from_str(&s).ok())
+    secret_lookup(&cfg.credential_name).and_then(|s| serde_json::from_str(&s).ok())
 }
 
 fn save(cfg: &ChatGptConfig, stored: &Stored) -> Result<()> {
     let json = serde_json::to_string(stored).map_err(|e| Error::Config(e.to_string()))?;
-    auricle_core::secret_set(&cfg.credential_name, &json)
+    secret_set(&cfg.credential_name, &json)
         .map_err(|e| Error::Config(format!("the credential store refused the sign-in: {e}")))
 }
 
@@ -103,9 +107,7 @@ pub fn chatgpt_account(cfg: &ChatGptConfig) -> Option<String> {
 
 /// The access token in memory, per credential entry, and the lock that keeps
 /// two refreshes of one sign-in from racing: a refresh token works once.
-struct Session {
-    access: tokio::sync::Mutex<Option<Access>>,
-}
+type Session = tokio::sync::Mutex<Option<Access>>;
 
 struct Access {
     token: String,
@@ -119,11 +121,7 @@ fn session(cfg: &ChatGptConfig) -> Arc<Session> {
     let mut sessions = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
     sessions
         .entry(cfg.credential_name.clone())
-        .or_insert_with(|| {
-            Arc::new(Session {
-                access: tokio::sync::Mutex::new(None),
-            })
-        })
+        .or_default()
         .clone()
 }
 
@@ -176,6 +174,15 @@ pub struct SignIn {
     state: String,
     nonce: String,
     verifier: String,
+}
+
+impl SignIn {
+    /// Whether a callback's query answers this attempt. OAuth has `state` sent
+    /// back with a refusal as well as an approval (RFC 6749, 4.1.2.1), so
+    /// anything without it came from somewhere else.
+    pub fn is_answered_by(&self, query: &HashMap<String, String>) -> bool {
+        query.get("state") == Some(&self.state)
+    }
 }
 
 /// Start a sign-in whose callback is `redirect_uri`, a listener on
@@ -255,6 +262,9 @@ pub async fn finish_sign_in(
     query: &HashMap<String, String>,
 ) -> Result<String> {
     let refuse = |why: &str| Err(Error::Config(why.to_string()));
+    if !attempt.is_answered_by(query) {
+        return refuse("the sign-in came back for a different attempt; try again");
+    }
     if let Some(error) = query.get("error") {
         if error == "access_denied" {
             return refuse("Auricle wasn't approved in ChatGPT, so nothing changed");
@@ -263,9 +273,6 @@ pub async fn finish_sign_in(
         return Err(Error::Config(format!(
             "ChatGPT didn't sign you in: {error} {detail}"
         )));
-    }
-    if query.get("state") != Some(&attempt.state) {
-        return refuse("the sign-in came back for a different attempt; try again");
     }
     if let Some(iss) = query.get("iss") {
         if iss.trim_end_matches('/') != cfg.auth_url.trim_end_matches('/') {
@@ -286,11 +293,6 @@ pub async fn finish_sign_in(
     let Some(code) = query.get("code") else {
         return refuse("the sign-in came back without a code; try again");
     };
-    // The client ID is kept only with a sign-in that worked (module docs).
-    let mut stored = load(cfg).unwrap_or_default();
-    if stored.host_id.is_empty() {
-        return refuse("this install's ChatGPT host ID was lost; try again");
-    }
 
     let resp = http(&cfg.auth_url)
         .post(auth(cfg, "/api/accounts/oauth/token"))
@@ -307,8 +309,8 @@ pub async fn finish_sign_in(
         .await
         .map_err(|e| Error::Config(format!("signing in to ChatGPT failed: {}", http_error(&e))))?;
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
     if !status.is_success() {
+        let body = error_text(resp).await;
         let err: OAuthError = serde_json::from_str(&body).unwrap_or_default();
         if err.error == "invalid_grant" {
             // Seen with a Free plan: the consent page let it through, then
@@ -323,7 +325,8 @@ pub async fn finish_sign_in(
             "signing in to ChatGPT failed: HTTP {status}: {head}"
         )));
     }
-    let tokens: TokenResponse = serde_json::from_str(&body)
+    let tokens: TokenResponse = read_json(resp)
+        .await
         .map_err(|e| Error::Config(format!("ChatGPT's sign-in answer could not be read: {e}")))?;
     let scopes: Vec<&str> = tokens.scope.as_deref().unwrap_or("").split(' ').collect();
     if !scopes.contains(&PLAN_SCOPE) {
@@ -339,15 +342,33 @@ pub async fn finish_sign_in(
         Some(id_token) => check_id_token(cfg, id_token, &client_id, &attempt.nonce)?,
         None => return refuse("ChatGPT's sign-in answer had no ID token"),
     };
+    // Loaded and saved under the lock a renewal and a sign-out hold, so none
+    // of them writes an older record over another's.
+    let session = session(cfg);
+    let mut access = session.lock().await;
+    // A sign-out stops this attempt before it takes the lock, and a stopped
+    // task only ends where it waits.
+    tokio::task::yield_now().await;
+    // The client ID is kept only with a sign-in that worked (module docs).
+    let mut stored = load(cfg).unwrap_or_default();
+    if stored.host_id.is_empty() {
+        return refuse("this install's ChatGPT host ID was lost; try again");
+    }
     stored.client_id = Some(client_id);
     stored.email = Some(email.clone());
     stored.refresh_token = Some(refresh_token);
     save(cfg, &stored)?;
-    *session(cfg).access.lock().await = Some(Access {
+    *access = Some(Access {
         token: tokens.access_token,
         expires: expiry(tokens.expires_in),
     });
     Ok(email)
+}
+
+async fn read_json<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+) -> std::result::Result<T, String> {
+    serde_json::from_slice(&read_body(resp).await?).map_err(|e| e.to_string())
 }
 
 #[derive(Deserialize)]
@@ -409,20 +430,35 @@ fn check_id_token(
     Ok(claims.email.unwrap_or_default())
 }
 
+/// At most a day out: `Instant` can't hold just any number of seconds.
 fn expiry(expires_in: Option<u64>) -> Instant {
-    Instant::now() + Duration::from_secs(expires_in.unwrap_or(3600))
+    Instant::now() + Duration::from_secs(expires_in.unwrap_or(3600).min(86_400))
 }
 
-/// A working access token, renewed when it is close to running out. A
-/// refresh that says the sign-in is over signs this install out.
+/// A working access token, renewed when it is close to running out.
 pub(crate) async fn access_token(cfg: &ChatGptConfig) -> Result<String> {
-    let session = session(cfg);
-    let mut access = session.access.lock().await;
+    // Waited for here, where a caller that goes away, as a closed tab's
+    // request does, leaves the queue.
+    let access = session(cfg).lock_owned().await;
     if let Some(a) = access.as_ref() {
         if a.expires > Instant::now() + REFRESH_MARGIN {
             return Ok(a.token.clone());
         }
     }
+    // A task of its own, so such a caller can't end the renewal between
+    // spending the refresh token and saving its replacement.
+    let cfg = cfg.clone();
+    tokio::spawn(async move { renew(&cfg, access).await })
+        .await
+        .map_err(|e| Error::Config(format!("renewing the ChatGPT sign-in failed: {e}")))?
+}
+
+/// Spend the refresh token on a new access token. A refusal that says the
+/// sign-in is over signs this install out.
+async fn renew(
+    cfg: &ChatGptConfig,
+    mut access: tokio::sync::OwnedMutexGuard<Option<Access>>,
+) -> Result<String> {
     let signed_out = || Error::Config(signed_out_message());
     let mut stored = load(cfg).ok_or_else(signed_out)?;
     let (Some(refresh_token), Some(client_id)) =
@@ -448,10 +484,12 @@ pub(crate) async fn access_token(cfg: &ChatGptConfig) -> Result<String> {
             ))
         })?;
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        let err: OAuthError = serde_json::from_str(&body).unwrap_or_default();
-        if SIGNED_OUT_CODES.contains(&err.error.as_str()) {
+        let err: OAuthError = serde_json::from_str(&error_text(resp).await).unwrap_or_default();
+        // Another Auricle on this account shares the record but not the lock.
+        // If it renewed first, the refusal is about a token already replaced.
+        let current = load(cfg).and_then(|s| s.refresh_token) == Some(refresh_token);
+        if SIGNED_OUT_CODES.contains(&err.error.as_str()) && current {
             stored.forget_sign_in();
             save(cfg, &stored)?;
             *access = None;
@@ -462,8 +500,17 @@ pub(crate) async fn access_token(cfg: &ChatGptConfig) -> Result<String> {
             "renewing the ChatGPT sign-in failed: HTTP {status} {detail}"
         )));
     }
-    let tokens: TokenResponse = serde_json::from_str(&body)
+    let tokens: TokenResponse = read_json(resp)
+        .await
         .map_err(|e| Error::Config(format!("ChatGPT's renewal answer could not be read: {e}")))?;
+    // The other Auricle may also have signed out meanwhile, or in as someone
+    // else. Its record stands. One that can't be read is not a sign-out: that
+    // keeps the host ID.
+    if load(cfg).is_some_and(|now| now.refresh_token != stored.refresh_token) {
+        return Err(Error::Config(
+            "the ChatGPT sign-in changed while it was being renewed; try again".to_string(),
+        ));
+    }
     // A refresh token works once: keep its replacement before using the
     // new access token, or the sign-in is lost with the next restart.
     if let Some(next) = tokens.refresh_token {
@@ -507,12 +554,12 @@ pub async fn chatgpt_models(cfg: &ChatGptConfig) -> Result<Vec<(String, String)>
         .await
         .map_err(|e| failed(http_error(&e)))?;
     let status = resp.status();
-    let body = resp.text().await.map_err(|e| failed(http_error(&e)))?;
     if !status.is_success() {
-        let head: String = body.chars().take(300).collect();
+        let head: String = error_text(resp).await.chars().take(300).collect();
         return Err(failed(format!("HTTP {status}: {head}")));
     }
-    let list: ModelList = serde_json::from_str(&body)
+    let list: ModelList = read_json(resp)
+        .await
         .map_err(|e| failed(format!("the list could not be read: {e}")))?;
     Ok(list
         .models
@@ -528,7 +575,7 @@ pub async fn chatgpt_models(cfg: &ChatGptConfig) -> Result<Vec<(String, String)>
 /// Drop the access token in memory, so the next request renews it first:
 /// for one OpenAI refused.
 pub(crate) async fn forget_access_token(cfg: &ChatGptConfig) {
-    *session(cfg).access.lock().await = None;
+    *session(cfg).lock().await = None;
 }
 
 /// What to tell a user whose sign-in has ended.
@@ -537,11 +584,19 @@ pub(crate) fn signed_out_message() -> String {
 }
 
 /// Sign this install out: OpenAI is asked to revoke the refresh token, and
-/// the record keeps only the host ID and client ID. Returns whether OpenAI
-/// confirmed the revocation; the sign-in is cleared here either way.
+/// the record keeps only the host ID. Returns whether OpenAI confirmed the
+/// revocation; the sign-in is cleared here either way, and also if the caller
+/// doesn't wait for it.
 pub async fn sign_out(cfg: &ChatGptConfig) -> Result<bool> {
+    let cfg = cfg.clone();
+    tokio::spawn(async move { end_sign_in(&cfg).await })
+        .await
+        .map_err(|e| Error::Config(format!("signing out of ChatGPT failed: {e}")))?
+}
+
+async fn end_sign_in(cfg: &ChatGptConfig) -> Result<bool> {
     let session = session(cfg);
-    let mut access = session.access.lock().await;
+    let mut access = session.lock().await;
     *access = None;
     let Some(mut stored) = load(cfg) else {
         return Ok(true);
@@ -567,6 +622,127 @@ pub async fn sign_out(cfg: &ChatGptConfig) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// The credential store of these tests, in memory.
+    static SECRETS: LazyLock<std::sync::Mutex<HashMap<String, String>>> =
+        LazyLock::new(Default::default);
+
+    pub(super) fn secret_lookup(name: &str) -> Option<String> {
+        SECRETS.lock().unwrap().get(name).cloned()
+    }
+
+    pub(super) fn secret_set(name: &str, value: &str) -> std::result::Result<(), String> {
+        let mut secrets = SECRETS.lock().unwrap();
+        secrets.insert(name.to_string(), value.to_string());
+        Ok(())
+    }
+
+    fn record(refresh_token: Option<&str>) -> Stored {
+        Stored {
+            host_id: "urn:uuid:test".to_string(),
+            client_id: refresh_token.map(|_| "app_issued".to_string()),
+            email: refresh_token.map(|t| format!("{t}@example.com")),
+            refresh_token: refresh_token.map(str::to_string),
+        }
+    }
+
+    /// Signed in with `refresh-1` and no access token yet, against an OpenAI
+    /// that takes half a second to answer.
+    async fn signed_in(asked: &str, answer: ResponseTemplate) -> (MockServer, ChatGptConfig) {
+        let openai = MockServer::start().await;
+        Mock::given(path(format!("/api/accounts/oauth/{asked}")))
+            .respond_with(answer.set_delay(Duration::from_millis(500)))
+            .mount(&openai)
+            .await;
+        let cfg = ChatGptConfig {
+            auth_url: openai.uri(),
+            credential_name: openai.uri(),
+            ..ChatGptConfig::default()
+        };
+        save(&cfg, &record(Some("refresh-1"))).unwrap();
+        (openai, cfg)
+    }
+
+    async fn first_request(openai: &MockServer) {
+        while openai.received_requests().await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn callers_that_go_away_do_not_queue_renewals() {
+        let (openai, cfg) = signed_in("token", ResponseTemplate::new(500)).await;
+        for _ in 0..3 {
+            let gone = tokio::time::timeout(Duration::from_millis(100), access_token(&cfg)).await;
+            assert!(gone.is_err());
+        }
+
+        access_token(&cfg).await.unwrap_err();
+
+        // The first one's, which had started, and this one's own.
+        assert_eq!(openai.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_sign_out_ends_the_sign_in_without_its_caller() {
+        let (openai, cfg) = signed_in("revoke", ResponseTemplate::new(200)).await;
+        let caller = tokio::spawn({
+            let cfg = cfg.clone();
+            async move { sign_out(&cfg).await }
+        });
+        first_request(&openai).await;
+        caller.abort();
+
+        for _ in 0..200 {
+            if chatgpt_account(&cfg).is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let left: Stored = load(&cfg).unwrap();
+        assert_eq!(left.refresh_token, None);
+        assert_eq!(left.host_id, "urn:uuid:test");
+    }
+
+    #[tokio::test]
+    async fn a_renewal_does_not_undo_what_another_auricle_did_meanwhile() {
+        let renewed = ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "access-2", "refresh_token": "refresh-2", "expires_in": 3600
+        }));
+        // Signed out there, and signed in as someone else.
+        for theirs in [record(None), record(Some("refresh-theirs"))] {
+            let (openai, cfg) = signed_in("token", renewed.clone()).await;
+            let (result, ()) = tokio::join!(access_token(&cfg), async {
+                first_request(&openai).await;
+                save(&cfg, &theirs).unwrap();
+            });
+
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("changed while"), "{err}");
+            let kept = load(&cfg).unwrap();
+            assert_eq!(kept.refresh_token, theirs.refresh_token);
+            assert_eq!(kept.email, theirs.email);
+            assert!(session(&cfg).lock().await.is_none());
+        }
+
+        // Nothing changed, or the record can't be read just then: refresh-1 is
+        // spent, so its replacement is kept.
+        for unreadable in [false, true] {
+            let (openai, cfg) = signed_in("token", renewed.clone()).await;
+            let (result, ()) = tokio::join!(access_token(&cfg), async {
+                first_request(&openai).await;
+                if unreadable {
+                    SECRETS.lock().unwrap().remove(&cfg.credential_name);
+                }
+            });
+
+            assert_eq!(result.unwrap(), "access-2");
+            let kept = load(&cfg).unwrap();
+            assert_eq!(kept.refresh_token.as_deref(), Some("refresh-2"));
+        }
+    }
 
     #[test]
     fn host_ids_are_opaque_version_4_uuids() {
@@ -580,6 +756,13 @@ mod tests {
         assert!(parts[2].starts_with('4'), "{id}");
         assert!("89ab".contains(&parts[3][..1]), "{id}");
         assert_ne!(id, new_host_id());
+    }
+
+    #[test]
+    fn a_token_may_claim_any_lifetime() {
+        let now = Instant::now();
+        assert!(expiry(None) >= now + Duration::from_secs(3600));
+        assert!(expiry(Some(u64::MAX)) >= now + Duration::from_secs(86_400));
     }
 
     #[test]

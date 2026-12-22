@@ -1,5 +1,15 @@
 /target
-/captures
+# `auricle capture` writes ./captures wherever it is run.
+captures/
+# Never commit recordings, databases, keys, or local config.
+*.wav
+!fixtures/*.wav
+*.db
+*.db-wal
+*.db-shm
+*.key
+.env*
+auricle.toml
 AURICLE_BUILD_PROMPTS.md
 COPILOT_BUILD_PROMPTS.md
 ui/node_modules
