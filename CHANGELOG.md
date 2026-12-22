@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.10 — 2026-12-22
 
 Fixes from a security and reliability review. The first few keep words that
 used to go missing without notice.

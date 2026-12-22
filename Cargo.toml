@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.9"
+version = "0.5.10"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/ManeeshJupalle/Auricle"
@@ -22,13 +22,13 @@ repository = "https://github.com/ManeeshJupalle/Auricle"
 readme = "README.md"
 
 [workspace.dependencies]
-auricle-core = { path = "crates/auricle-core", version = "0.5.9" }
-auricle-capture = { path = "crates/auricle-capture", version = "0.5.9" }
-auricle-pipeline = { path = "crates/auricle-pipeline", version = "0.5.9" }
-auricle-stt = { path = "crates/auricle-stt", version = "0.5.9" }
-auricle-llm = { path = "crates/auricle-llm", version = "0.5.9" }
-auricle-vision = { path = "crates/auricle-vision", version = "0.5.9" }
-auricle-server = { path = "crates/auricle-server", version = "0.5.9" }
+auricle-core = { path = "crates/auricle-core", version = "0.5.10" }
+auricle-capture = { path = "crates/auricle-capture", version = "0.5.10" }
+auricle-pipeline = { path = "crates/auricle-pipeline", version = "0.5.10" }
+auricle-stt = { path = "crates/auricle-stt", version = "0.5.10" }
+auricle-llm = { path = "crates/auricle-llm", version = "0.5.10" }
+auricle-vision = { path = "crates/auricle-vision", version = "0.5.10" }
+auricle-server = { path = "crates/auricle-server", version = "0.5.10" }
 # Screen capture (Windows.Graphics.Capture) + OCR (Windows.Media.Ocr) for
 # auricle-vision. Feature list is the probe-verified minimum; note
 # Security_Authorization_AppCapabilityAccess is required for

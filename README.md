@@ -37,7 +37,7 @@
   <sub>A finished meeting. Every meeting in the dashboard images and demos below is made up.</sub>
 </p>
 
-> **What's in the download today.** The latest release is v0.5.9: meeting
+> **What's in the download today.** The latest release is v0.5.10: meeting
 > transcripts, summaries, search, and the copilot, plus dictation, the MCP
 > server, line-level search, retention and backups, and summaries and answers
 > on your own ChatGPT plan, in the look these
