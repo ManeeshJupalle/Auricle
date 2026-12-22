@@ -69,7 +69,7 @@ async-trait = "0.1"
 whisper-rs = "0.16"
 voice_activity_detector = "0.2.1"
 # `stream` exposes bytes_stream() for SSE chat streaming (auricle-llm).
-reqwest = { version = "0.12", features = ["multipart", "json", "stream"] }
+reqwest = { version = "0.13", features = ["multipart", "json", "stream"] }
 sha2 = "0.11"
 # Sign in with ChatGPT (auricle-llm): the PKCE verifier and state come from
 # the OS random source, and are sent base64url-encoded, as are a JWT's parts.
